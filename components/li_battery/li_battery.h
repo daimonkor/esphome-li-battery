@@ -2,6 +2,7 @@
 
 #include "esphome/core/component.h"
 #include "esphome/core/defines.h"
+#include "esphome/core/preferences.h"
 #include "esphome/components/sensor/sensor.h"
 #ifdef USE_BINARY_SENSOR
 #include "esphome/components/binary_sensor/binary_sensor.h"
@@ -23,7 +24,10 @@ namespace li_battery {
 using ::li_battery_core::Chemistry;
 using ::li_battery_core::Config;
 using ::li_battery_core::CurvePoint;
+using ::li_battery_core::Cycle;
 using ::li_battery_core::Estimator;
+using ::li_battery_core::Learned;
+using ::li_battery_core::Saved;
 using ::li_battery_core::State;
 
 enum class Restore : uint8_t { NONE = 0, RTC = 1 };
@@ -47,6 +51,7 @@ class LiBattery : public PollingComponent {
   void setup() override;
   void update() override;
   void dump_config() override;
+  void on_safe_shutdown() override;   // before deep sleep and before a restart
   float get_setup_priority() const override { return setup_priority::DATA; }
 
   // inputs
@@ -66,6 +71,7 @@ class LiBattery : public PollingComponent {
   Param &critical() { return this->critical_; }
   Param &resume() { return this->resume_; }
   Config &core_config() { return this->est_.cfg; }
+  void set_counter_key(uint32_t key) { this->counter_key_ = key; }   // where in flash the charge counter is kept
 
   // outputs
   void set_percent_sensor(sensor::Sensor *s) { this->percent_s_ = s; }
@@ -74,6 +80,10 @@ class LiBattery : public PollingComponent {
   void set_remaining_sensor(sensor::Sensor *s) { this->remaining_s_ = s; }
   void set_time_left_sensor(sensor::Sensor *s) { this->time_left_s_ = s; }
   void set_power_out_sensor(sensor::Sensor *s) { this->power_s_ = s; }
+  void set_average_current_sensor(sensor::Sensor *s) { this->average_s_ = s; }
+  void set_on_battery_sensor(sensor::Sensor *s) { this->on_battery_s_ = s; }
+  void set_starts_sensor(sensor::Sensor *s) { this->starts_s_ = s; }
+  void set_start_time_sensor(sensor::Sensor *s) { this->start_time_s_ = s; }
 #ifdef USE_BINARY_SENSOR
   void set_charging_binary_sensor(binary_sensor::BinarySensor *s) { this->charging_s_ = s; }
   void set_low_binary_sensor(binary_sensor::BinarySensor *s) { this->low_s_ = s; }
@@ -81,6 +91,7 @@ class LiBattery : public PollingComponent {
 #endif
 #ifdef USE_TEXT_SENSOR
   void set_status_text_sensor(text_sensor::TextSensor *s) { this->status_s_ = s; }
+  void set_last_discharge_text_sensor(text_sensor::TextSensor *s) { this->last_s_ = s; }
 #endif
 
   // ---- for lambdas
@@ -111,8 +122,25 @@ class LiBattery : public PollingComponent {
   // forget everything (new battery)
   void reset();
 
+  // ---- 1.4.0 charge counter (`counter:`)
+  // a load on top of the awake current while it is on, mA (e.g. Wi-Fi); 0 = off
+  void set_load(float ma);
+  // a known one-off consumption, mAh
+  void add_charge(float mah);
+  // The running discharge and the last finished one: hours(), wakes, awake_s() (one start, s), awake_h(),
+  // p0 / p (percent at the start / now). last_discharge().running() is false until there has been one.
+  const Cycle &discharge() const { return this->st_().run; }
+  const Cycle &last_discharge() const { return this->st_().learned.last; }
+  // the learned currents (sleep_ma, awake_ma) and the number of discharges they come from
+  const Learned &learned() const { return this->st_().learned; }
+  // average current of the device, mA; NAN = not known well enough yet
+  float average_ma() const { return this->state_ != nullptr ? this->est_.average_ma() : NAN; }
+
  protected:
   void apply_params_();
+  void count_();
+  void save_();
+  const State &st_() const { return this->state_ != nullptr ? *this->state_ : this->ram_state_; }   // also before setup()
   void process_(float v, float i);
   void publish_();
   bool has_current_input_() const { return this->current_ != nullptr || this->power_in_ != nullptr; }
@@ -128,13 +156,19 @@ class LiBattery : public PollingComponent {
   State ram_state_;
   float last_i_{NAN};
 
+  uint32_t counter_key_{0};
+  ESPPreferenceObject counter_pref_;
+  uint32_t counted_{0};   // millis() up to which the time awake is counted
+  float load_ma_{0};
+
   sensor::Sensor *percent_s_{nullptr}, *voltage_s_{nullptr}, *report_s_{nullptr}, *remaining_s_{nullptr},
-      *time_left_s_{nullptr}, *power_s_{nullptr};
+      *time_left_s_{nullptr}, *power_s_{nullptr}, *average_s_{nullptr}, *on_battery_s_{nullptr}, *starts_s_{nullptr},
+      *start_time_s_{nullptr};
 #ifdef USE_BINARY_SENSOR
   binary_sensor::BinarySensor *charging_s_{nullptr}, *low_s_{nullptr}, *critical_s_{nullptr};
 #endif
 #ifdef USE_TEXT_SENSOR
-  text_sensor::TextSensor *status_s_{nullptr};
+  text_sensor::TextSensor *status_s_{nullptr}, *last_s_{nullptr};
 #endif
 };
 

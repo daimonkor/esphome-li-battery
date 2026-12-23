@@ -8,6 +8,8 @@ ESPHome external component: state of charge for **LiPo / Li-ion (18650, 21700) /
   only falls unless the battery is charging, low / critical levels that survive deep sleep.
   With `charge_detect: true` it also tells when the battery is on the charger (no charge-status pin
   needed) and how fast it discharges, so `time_left` works without a current sensor.
+  With `counter:` it counts the charge from the time asleep and awake and learns the real consumption
+  from every discharge.
 - **Voltage + current (or power)** — INA226 and the like. Open-circuit voltage `V + I·R`, charging
   detected by the current sign with hysteresis and debounce, coulomb counting while charging and
   for 20 min after it, then back to the voltage curve.
@@ -144,6 +146,33 @@ bottom (as fuel-gauge ICs smooth SOC). If the curve falls more than `full_max_ga
 during the hold, the cell was not full and the curve is shown as is. `true_percent()` gives the curve
 alone, `full_holding()` whether 100 % is being held.
 
+**Charge counter without a current sensor** (with `charge_detect`, 1.4.0): `counter:`. There is nothing to
+measure the current with, but the board knows how long it sleeps and how long it is awake. From charge to
+charge the counter adds up `sleep_current × hours asleep + awake_current × hours awake`; when the battery is
+charged again, it compares the sum with what the battery really gave (`capacity` × the percent drop) and
+corrects both currents. From then on the percent is the counter corrected by the voltage, each as far as it
+can be trusted, and `time_left` comes from the learned consumption, right after the charge. On a model of
+100 different LiPo cells the percent was off by 4.7 % by the voltage alone, 2.3 % after one discharge and
+2.1 % after two. Until the first discharge is over everything works as before, by the voltage.
+
+| Key in `counter:` | Default | |
+|---|---|---|
+| `sleep_current` | `50uA` | deep sleep, a value to start from |
+| `awake_current` | `40mA` | awake, a value to start from |
+| `measured` | `false` | `true`: both currents were measured — the counter is used from the first discharge |
+| `boot_time` | `200ms` | per start: ROM and bootloader, before the program runs |
+| `correct_percent` | `true` | `false`: the percent stays by the voltage, the counter only counts |
+| `average_current` | — | sensor, mA: the whole device, on average; unknown until it is known well enough |
+| `on_battery` | — | sensor, h since the charge |
+| `starts` / `start_time` | — | sensors: starts since the charge, average length of one start in seconds |
+| `last_discharge` | — | text: `100 -> 3 %, 23.5 d, 11500 starts x 2.3 s, 1.58 mA` |
+
+It is a calculation, not a measurement. The mA are as right as `capacity` is; the percent and the time left
+hardly depend on it. A big load that is on now and then has to be reported: `id(bat).set_load(60)` when Wi-Fi
+comes on (mA on top of `awake_current`), `set_load(0)` when it goes off. A discharge of less than 20 % teaches
+nothing. The data is kept in flash (once an hour), because a flat battery clears RTC memory. ESP32 only; with
+`deep_sleep` it needs `restore: rtc`.
+
 **Current tuning (A):** `charge_enter_current` (−0.008), `charge_exit_current` (−0.004),
 `discharge_current` (0.008), `debounce` (2 updates), `full_voltage` (4.15 V per cell, by chemistry),
 `full_current` (−0.05: above it at full voltage = 100 %), `hold_after_charge` (20min),
@@ -158,6 +187,8 @@ alone, `full_holding()` whether 100 % is being held.
 **In lambdas:** `id(bat).percent()`, `is_low()`, `is_critical()`, `is_charging()`, `rest_voltage()`,
 `report_voltage()`, `remaining_mah()`, `discharge_rate_pct_h()`, `time_left_h()`, `voltage_for_percent(30, current)` (pack voltage for a percent, with a current — what a meter
 shows under that load; e.g. a modem cut-off), `process_voltage(v)`, `rescale(ratio)` (divider factor changed), `reset()`.
+With `counter:` — `set_load(mA)`, `add_charge(mAh)`, `average_ma()`, `discharge()` and `last_discharge()` (`.hours()`,
+`.wakes`, `.awake_s()`, `.awake_h()`, `.p0`, `.p`), `learned()` (`.sleep_ma`, `.awake_ma`, `.cycles`).
 
 ## Tests
 
@@ -165,7 +196,8 @@ The core (`li_battery_core.h`) has no ESPHome dependency.
 
 - `make -C tests/host` — ~3 million checks: scenarios with explicit expectations, plus equivalence runs
   against the code li_battery replaced in two real devices (a BLE motion sensor on a LiPo and a solar
-  beehive scale with an INA226 and 18650 cells);
+  beehive scale with an INA226 and 18650 cells); the charge counter on a real discharge of the motion sensor
+  and on 100 model cells; the component itself through deep sleep, restarts and a flat battery;
 - `make -C tests/host replay` — 6 days of real INA226 data from the scale: 26 080 ticks, the same result as
   the scale's own code on every tick, within 0.74 % of what it reported to Home Assistant;
 - `python3 -m pytest tests/config` — good and bad ESPHome configs.

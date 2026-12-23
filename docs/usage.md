@@ -39,7 +39,7 @@ Log after flashing:
 
 | You have | Give li_battery | You get |
 |---|---|---|
-| ADC + divider | `voltage` | percent, low / critical, averaged voltage (+ charging and time left with `charge_detect: true`) |
+| ADC + divider | `voltage` | percent, low / critical, averaged voltage (+ charging and time left with `charge_detect: true`, + consumption with `counter:`) |
 | INA226 / INA219 (V and I) | `voltage`, `current` | + charging, status, coulomb counting, time left, power |
 | V and signed power | `voltage`, `power` | same, I = P / V |
 | your own rest-voltage logic | nothing — call `id(bat).process_voltage(v)` | percent, levels |
@@ -133,7 +133,7 @@ script:
 
 Available: `percent()`, `is_low()`, `is_critical()`, `is_charging()`, `discharge_rate_pct_h()`, `time_left_h()`, `rest_voltage()`,
 `report_voltage()`, `remaining_mah()`, `voltage_for_percent(p, current)`, `process_voltage(v)`,
-`rescale(ratio)`, `reset()`.
+`rescale(ratio)`, `reset()`; with `counter:` see section 7.
 
 ## 6. Divider factor changed from HA
 
@@ -150,7 +150,46 @@ number:
           if (id(vbat_factor).state > 0) id(bat).rescale(x / id(vbat_factor).state);
 ```
 
-## 7. Packs
+## 7. Count the charge without a current sensor
+
+```yaml
+li_battery:
+  id: bat
+  capacity: 920
+  restore: rtc
+  charge_detect: true
+  counter:
+    sleep_current: 70uA      # data sheet or a guess: only to start from
+    awake_current: 35mA
+    average_current: {name: Battery average current}
+    on_battery: {name: Battery time since charge}
+    starts: {name: Battery starts since charge}
+    start_time: {name: Battery length of a start}
+    last_discharge: {name: Battery last discharge}   # 100 -> 3 %, 23.5 d, 11500 starts x 2.3 s, 1.58 mA
+```
+
+The counter adds up the time asleep and awake from charge to charge and corrects the two currents after every
+discharge, so give it one full discharge before you judge the numbers. Tell it about Wi-Fi if it is on only
+sometimes (a service mode, an update), else its charge is taken for sleep:
+
+```yaml
+wifi:
+  on_connect:
+    - lambda: id(bat).set_load(60);   # mA on top of awake_current
+  on_disconnect:
+    - lambda: id(bat).set_load(0);
+```
+
+In a lambda, e.g. to send it with your own protocol:
+
+```cpp
+const auto &now = id(bat).discharge();        // since the charge
+ESP_LOGI("bat", "%.1f h, %u starts, %.1f s each", now.hours(), (unsigned) now.wakes, now.awake_s());
+const auto &last = id(bat).last_discharge();  // the last finished one
+if (last.running()) ESP_LOGI("bat", "%.0f -> %.0f %% in %.1f d", last.p0, last.p, last.hours() / 24);
+```
+
+## 8. Packs
 
 | Pack | Config |
 |---|---|
@@ -160,7 +199,7 @@ number:
 | 4S LiFePO4 | `chemistry: lifepo4`, `cells_series: 4` |
 | your own cell | `chemistry: custom`, `curve: [{voltage: 3.0V, percent: 0}, …]` |
 
-## 8. Check it
+## 9. Check it
 
 ```bash
 make -C tests/host          # core: curves, both modes, equivalence with the code it replaced

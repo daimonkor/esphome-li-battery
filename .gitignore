@@ -1,4 +1,5 @@
 tests/host/test_core
+tests/host/test_component
 .esphome/
 __pycache__/
 *.pyc

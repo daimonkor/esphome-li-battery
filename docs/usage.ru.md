@@ -39,7 +39,7 @@ li_battery:
 
 | Что есть | Что дать li_battery | Что получишь |
 |---|---|---|
-| АЦП + делитель | `voltage` | процент, low / critical, усреднённое напряжение (+ зарядка и время работы с `charge_detect: true`) |
+| АЦП + делитель | `voltage` | процент, low / critical, усреднённое напряжение (+ зарядка и время работы с `charge_detect: true`, + расход с `counter:`) |
 | INA226 / INA219 (V и I) | `voltage`, `current` | + зарядка, статус, счёт кулонов, оставшееся время, мощность |
 | V и мощность со знаком | `voltage`, `power` | то же, I = P / V |
 | своя логика напряжения покоя | ничего — вызывай `id(bat).process_voltage(v)` | процент, уровни |
@@ -134,7 +134,7 @@ script:
 
 Доступно: `percent()`, `is_low()`, `is_critical()`, `is_charging()`, `discharge_rate_pct_h()`, `time_left_h()`, `rest_voltage()`,
 `report_voltage()`, `remaining_mah()`, `voltage_for_percent(p, ток)`, `process_voltage(v)`,
-`rescale(ratio)`, `reset()`.
+`rescale(ratio)`, `reset()`; с `counter:` — см. раздел 7.
 
 ## 6. Поменяли коэффициент делителя из HA
 
@@ -154,7 +154,46 @@ number:
 Проверено на датчике движения: коэффициент 2.03 → 1.95 — на следующем же пробуждении 100 % → 77 %,
 4.16 → 3.99 В; обратно 2.03 — сразу 100 %, 4.17 В.
 
-## 7. Сборки
+## 7. Счёт расхода без датчика тока
+
+```yaml
+li_battery:
+  id: bat
+  capacity: 920
+  restore: rtc
+  charge_detect: true
+  counter:
+    sleep_current: 70uA      # по даташиту или на глаз: только для начала
+    awake_current: 35mA
+    average_current: {name: Battery average current}
+    on_battery: {name: Battery time since charge}
+    starts: {name: Battery starts since charge}
+    start_time: {name: Battery length of a start}
+    last_discharge: {name: Battery last discharge}   # 100 -> 3 %, 23.5 d, 11500 starts x 2.3 s, 1.58 mA
+```
+
+Счётчик складывает время сна и работы от зарядки до зарядки и поправляет оба тока после каждого разряда, поэтому
+судить о цифрах можно после первого полного разряда. Если Wi-Fi включается только иногда (сервисный режим,
+обновление), сообщи о нём, иначе его расход запишется на сон:
+
+```yaml
+wifi:
+  on_connect:
+    - lambda: id(bat).set_load(60);   # мА сверх awake_current
+  on_disconnect:
+    - lambda: id(bat).set_load(0);
+```
+
+В лямбде, например чтобы отправить своим протоколом:
+
+```cpp
+const auto &now = id(bat).discharge();        // с последней зарядки
+ESP_LOGI("bat", "%.1f h, %u starts, %.1f s each", now.hours(), (unsigned) now.wakes, now.awake_s());
+const auto &last = id(bat).last_discharge();  // прошлый, уже законченный разряд
+if (last.running()) ESP_LOGI("bat", "%.0f -> %.0f %% in %.1f d", last.p0, last.p, last.hours() / 24);
+```
+
+## 8. Сборки
 
 | Сборка | Конфиг |
 |---|---|
@@ -166,7 +205,7 @@ number:
 
 Ёмкость — всегда мА·ч **одной банки**, просто числом.
 
-## 8. Проверка
+## 9. Проверка
 
 ```bash
 make -C tests/host               # ядро: кривые, оба режима, совпадение со старым кодом

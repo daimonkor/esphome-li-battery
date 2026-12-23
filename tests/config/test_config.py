@@ -46,6 +46,27 @@ GOOD = {
     "current_and_power": "li_battery:\n  voltage: v\n  current: i\n  power: i\n",
     "lifepo4_4s": "li_battery:\n  voltage: v\n  chemistry: lifepo4\n  cells_series: 4\n",
     "charge_detect": "li_battery:\n  voltage: v\n  charge_detect: true\n  charge_voltage: 4.17\n  charging:\n    name: c\n  time_left:\n    name: t\n",
+    "counter": "li_battery:\n  voltage: v\n  charge_detect: true\n  capacity: 920\n  counter:\n",
+    "counter_all": textwrap.dedent("""\
+        deep_sleep:
+          sleep_duration: 5min
+        li_battery:
+          voltage: v
+          charge_detect: true
+          capacity: 920
+          restore: rtc
+          counter:
+            sleep_current: 60uA
+            awake_current: 35mA
+            measured: true
+            boot_time: 300ms
+            correct_percent: false
+            average_current: {name: a}
+            on_battery: {name: b}
+            starts: {name: c}
+            start_time: {name: d}
+            last_discharge: {name: e}
+        """),
     "custom_curve": textwrap.dedent("""\
         li_battery:
           voltage: v
@@ -73,6 +94,27 @@ BAD = {
     "charge_detect_with_current": (
         "li_battery:\n  voltage: v\n  current: i\n  charge_detect: true\n",
         "'charge_detect' is for voltage only",
+    ),
+    "counter_with_current": (
+        "li_battery:\n  voltage: v\n  current: i\n  capacity: 920\n  counter:\n",
+        "'counter' is for boards without a current sensor",
+    ),
+    "counter_without_charge_detect": (
+        "li_battery:\n  voltage: v\n  capacity: 920\n  counter:\n",
+        "'counter' needs charge_detect: true",
+    ),
+    "counter_without_capacity": (
+        "li_battery:\n  voltage: v\n  charge_detect: true\n  counter:\n",
+        "'counter' needs the 'capacity'",
+    ),
+    "counter_sleep_without_rtc": (
+        "deep_sleep:\n  sleep_duration: 5min\n"
+        "li_battery:\n  voltage: v\n  charge_detect: true\n  capacity: 920\n  counter:\n",
+        "needs restore: rtc",
+    ),
+    "counter_current_in_amperes": (
+        "li_battery:\n  voltage: v\n  charge_detect: true\n  capacity: 920\n  counter:\n    awake_current: 35\n",
+        "awake_current",
     ),
 }
 

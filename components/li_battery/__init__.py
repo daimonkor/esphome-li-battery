@@ -6,6 +6,7 @@ https://github.com/daimonkor/esphome-li-battery
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
+import esphome.final_validate as fv
 from esphome.components import binary_sensor, number, sensor, text_sensor
 from esphome.const import (
     CONF_CURRENT,
@@ -15,17 +16,23 @@ from esphome.const import (
     CONF_VOLTAGE,
     DEVICE_CLASS_BATTERY,
     DEVICE_CLASS_BATTERY_CHARGING,
+    DEVICE_CLASS_CURRENT,
     DEVICE_CLASS_DURATION,
     DEVICE_CLASS_POWER,
     DEVICE_CLASS_PROBLEM,
     DEVICE_CLASS_VOLTAGE,
     ENTITY_CATEGORY_DIAGNOSTIC,
+    PLATFORM_ESP32,
+    PLATFORM_HOST,
     STATE_CLASS_MEASUREMENT,
     UNIT_HOUR,
+    UNIT_MILLIAMP,
     UNIT_PERCENT,
+    UNIT_SECOND,
     UNIT_VOLT,
     UNIT_WATT,
 )
+from esphome.helpers import fnv1_hash
 
 CODEOWNERS = ["@daimonkor"]
 AUTO_LOAD = ["sensor", "binary_sensor", "text_sensor"]
@@ -59,6 +66,18 @@ CONF_CHARGE_VOLTAGE = "charge_voltage"
 CONF_CHARGE_JUMP = "charge_jump"
 CONF_FULL_HOLD = "full_hold"
 CONF_FULL_MAX_GAP = "full_max_gap"
+# charge counter
+CONF_COUNTER = "counter"
+CONF_SLEEP_CURRENT = "sleep_current"
+CONF_AWAKE_CURRENT = "awake_current"
+CONF_MEASURED = "measured"
+CONF_BOOT_TIME = "boot_time"
+CONF_CORRECT_PERCENT = "correct_percent"
+CONF_AVERAGE_CURRENT = "average_current"
+CONF_ON_BATTERY = "on_battery"
+CONF_STARTS = "starts"
+CONF_START_TIME = "start_time"
+CONF_LAST_DISCHARGE = "last_discharge"
 # outputs
 CONF_PERCENT = "percent"
 CONF_REST_VOLTAGE = "rest_voltage"
@@ -117,8 +136,71 @@ def _validate(config):
         raise cv.Invalid("'curve' is only used with chemistry: custom")
     if config.get(CONF_CHARGE_DETECT) and (CONF_CURRENT in config or CONF_POWER in config):
         raise cv.Invalid("'charge_detect' is for voltage only; with a current the charging state comes from its sign")
+    if CONF_COUNTER in config:
+        if CONF_CURRENT in config or CONF_POWER in config:
+            raise cv.Invalid("'counter' is for boards without a current sensor")
+        if not config[CONF_CHARGE_DETECT]:
+            raise cv.Invalid("'counter' needs charge_detect: true — a discharge is counted from charge to charge")
+        if CONF_CAPACITY not in config:
+            raise cv.Invalid("'counter' needs the 'capacity' of the battery")
     return config
 
+
+def _final_validate(config):
+    if CONF_COUNTER in config and "deep_sleep" in fv.full_config.get() and config[CONF_RESTORE] != "rtc":
+        raise cv.Invalid("'counter' with deep_sleep needs restore: rtc — else the time asleep is lost", path=[CONF_RESTORE])
+    return config
+
+
+FINAL_VALIDATE_SCHEMA = _final_validate
+
+# 1.4.0: charge counted from the time asleep / awake (no current sensor); every discharge corrects the currents
+COUNTER_SCHEMA = cv.All(
+    lambda value: {} if value is None else value,  # just `counter:`
+    cv.Schema(
+        {
+            # start values, until the first discharge has corrected them
+            cv.Optional(CONF_SLEEP_CURRENT, default="50uA"): cv.All(cv.current, cv.float_range(min=0, max=1)),
+            cv.Optional(CONF_AWAKE_CURRENT, default="40mA"): cv.All(cv.current, cv.float_range(min=0.0001, max=5)),
+            # the two currents were measured, not guessed: use the counter from the first discharge
+            cv.Optional(CONF_MEASURED, default=False): cv.boolean,
+            cv.Optional(CONF_BOOT_TIME, default="200ms"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_CORRECT_PERCENT, default=True): cv.boolean,
+            cv.Optional(CONF_AVERAGE_CURRENT): sensor.sensor_schema(
+                unit_of_measurement=UNIT_MILLIAMP,
+                accuracy_decimals=2,
+                device_class=DEVICE_CLASS_CURRENT,
+                state_class=STATE_CLASS_MEASUREMENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            cv.Optional(CONF_ON_BATTERY): sensor.sensor_schema(
+                unit_of_measurement=UNIT_HOUR,
+                accuracy_decimals=1,
+                device_class=DEVICE_CLASS_DURATION,
+                state_class=STATE_CLASS_MEASUREMENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            cv.Optional(CONF_STARTS): sensor.sensor_schema(
+                accuracy_decimals=0,
+                icon="mdi:counter",
+                state_class=STATE_CLASS_MEASUREMENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            cv.Optional(CONF_START_TIME): sensor.sensor_schema(
+                unit_of_measurement=UNIT_SECOND,
+                accuracy_decimals=1,
+                device_class=DEVICE_CLASS_DURATION,
+                state_class=STATE_CLASS_MEASUREMENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            cv.Optional(CONF_LAST_DISCHARGE): text_sensor.text_sensor_schema(
+                icon="mdi:battery-clock", entity_category=ENTITY_CATEGORY_DIAGNOSTIC
+            ),
+        }
+    ),
+    # needs a clock and memory that go on through deep sleep; host is for the tests
+    cv.only_on([PLATFORM_ESP32, PLATFORM_HOST]),
+)
 
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
@@ -153,6 +235,7 @@ CONFIG_SCHEMA = cv.All(
             # 1.3.0: after a full charge hold 100 % this long, then close the gap to the curve gradually; 0s = off
             cv.Optional(CONF_FULL_HOLD, default="6h"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_FULL_MAX_GAP, default=10): cv.float_range(min=0, max=50),  # %
+            cv.Optional(CONF_COUNTER): COUNTER_SCHEMA,
             # voltage + current tuning (A; minus = charge)
             cv.Optional(CONF_CHARGE_ENTER_CURRENT, default=-0.008): cv.float_,
             cv.Optional(CONF_CHARGE_EXIT_CURRENT, default=-0.004): cv.float_,
@@ -276,6 +359,21 @@ async def to_code(config):
         cg.add(cg.RawStatement(f"{var}->core_config().full_anchor = {'true' if hold_ms > 0 else 'false'};"))
         cg.add(cg.RawStatement(f"{var}->core_config().full_relax_ms = {hold_ms}UL;"))
         cg.add(cg.RawStatement(f"{var}->core_config().full_max_gap_pct = {config[CONF_FULL_MAX_GAP]}f;"))
+    if (counter := config.get(CONF_COUNTER)) is not None:
+        cg.add(var.set_counter_key(fnv1_hash(f"li_battery_counter_{config[CONF_ID].id}")))
+        cg.add(cg.RawStatement(f"{var}->core_config().counter = true;"))
+        cg.add(cg.RawStatement(f"{var}->core_config().sleep_ma = {counter[CONF_SLEEP_CURRENT] * 1000}f;"))
+        cg.add(cg.RawStatement(f"{var}->core_config().awake_ma = {counter[CONF_AWAKE_CURRENT] * 1000}f;"))
+        if counter[CONF_MEASURED]:
+            cg.add(cg.RawStatement(f"{var}->core_config().start_err = 0.15f;"))
+        cg.add(cg.RawStatement(f"{var}->core_config().boot_ms = {counter[CONF_BOOT_TIME].total_milliseconds}UL;"))
+        percent = str(counter[CONF_CORRECT_PERCENT]).lower()
+        cg.add(cg.RawStatement(f"{var}->core_config().counter_percent = {percent};"))
+        for key in (CONF_AVERAGE_CURRENT, CONF_ON_BATTERY, CONF_STARTS, CONF_START_TIME):
+            if key in counter:
+                cg.add(getattr(var, f"set_{key}_sensor")(await sensor.new_sensor(counter[key])))
+        if CONF_LAST_DISCHARGE in counter:
+            cg.add(var.set_last_discharge_text_sensor(await text_sensor.new_text_sensor(counter[CONF_LAST_DISCHARGE])))
     cg.add(cg.RawStatement(f"{var}->core_config().charge_enter_a = {config[CONF_CHARGE_ENTER_CURRENT]}f;"))
     cg.add(cg.RawStatement(f"{var}->core_config().charge_exit_a = {config[CONF_CHARGE_EXIT_CURRENT]}f;"))
     cg.add(cg.RawStatement(f"{var}->core_config().discharge_a = {config[CONF_DISCHARGE_CURRENT]}f;"))

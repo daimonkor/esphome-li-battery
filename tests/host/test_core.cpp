@@ -571,6 +571,429 @@ static void test_no_restart_after_charge() {
   CHECK(!s2.chg_after);
 }
 
+// ------------------------------------------------------------------ 1.4.0 charge counter
+static Config counter_cfg() {
+  Config c = charge_cfg();
+  c.counter = true;
+  c.capacity_mah = 920;
+  c.critical_v = 3.30f;
+  c.resume_v = 3.45f;
+  c.sleep_ma = 0.06f;
+  c.awake_ma = 35;
+  return c;
+}
+
+// A board that sleeps and wakes every 5 min on a battery whose rest voltage follows the curve exactly.
+struct Board {
+  Estimator &e;
+  int64_t t = 1000;
+  float soc = 100, cap = 920;
+  float sleep_ma = 0.6f, awake_ma = 50;
+  float awake_s = 4, load_ma = 0, sag_v = 0;
+  float period_s = 300;
+
+  explicit Board(Estimator &est) : e(est) {}
+  float v() const { return voltage_from_pct(e.cfg.curve, soc) - sag_v; }
+  // one start: sleep, boot (the clock of the program starts after it), measure, stay awake
+  float start(float volt) {
+    e.count_sleep((int64_t) ((period_s - awake_s) * 1000) + e.cfg.boot_ms);
+    t += (int64_t) (period_s * 1000);
+    const float p = e.update_voltage(volt, t);
+    e.count_awake((int64_t) (awake_s * 1000) - e.cfg.boot_ms);
+    if (load_ma > 0) e.count_mah(load_ma * awake_s / 3600);
+    soc -= (sleep_ma * (period_s - awake_s) + (awake_ma + load_ma) * awake_s) / 3600 / cap * 100;
+    if (soc < 0) soc = 0;
+    return p;
+  }
+  float start() { return start(v()); }
+  float average_ma() const { return (sleep_ma * (period_s - awake_s) + awake_ma * awake_s) / period_s; }
+  void charge() {
+    for (float x = v() + 0.08f; x < 4.2f; x += 0.02f) start(x);
+    for (int k = 0; k < 12; k++) start(k % 2 ? 4.205f : 4.20f);
+    soc = 100;
+  }
+  void discharge(float to) {
+    while (soc > to) start();
+  }
+};
+
+static void test_counter_times() {
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  b.charge();
+  for (int k = 0; k < 4; k++) b.start();                  // off the charger: a new discharge
+  CHECK(!st.charging && e.running().running());
+  const uint32_t w0 = e.running().wakes;
+  const float h0 = e.running().hours(), a0 = e.running().awake_h();
+  for (int k = 0; k < 12 * 24; k++) b.start();            // a day
+  CHECK(e.running().wakes - w0 == 12 * 24);
+  CHECK_NEAR(e.running().hours() - h0, 24, 0.01);
+  CHECK_NEAR(e.running().awake_h() - a0, 12 * 24 * 4.0 / 3600, 0.001);   // the boot time is in it
+  CHECK_NEAR(e.running().awake_s(), 4, 0.1);
+  e.count_sleep(-5000);                                   // a clock that went back
+  e.count_awake(-5000);
+  CHECK(e.running().wakes - w0 == 12 * 24);
+}
+
+// The start values are 10 times off asleep: one discharge fixes the average, and the forecast with it.
+static void test_counter_learns() {
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  b.charge();
+  b.discharge(2);
+  CHECK(e.learned().cycles == 0);                         // counted until the battery is charged again
+  b.charge();
+  CHECK(e.learned().cycles == 1);
+  const Cycle &last = e.learned().last;
+  CHECK_NEAR(last.p0, 100, 1);
+  CHECK_NEAR(last.p, 2, 1);
+  CHECK_NEAR(last.hours(), 920 * 0.98f / b.average_ma(), 5);
+  CHECK_NEAR(last.awake_s(), 4, 0.1);
+  // the next discharge: known from the first day, the percent stays on the battery
+  for (int k = 0; k < 12 * 24; k++) b.start();
+  CHECK_NEAR(e.average_ma(), b.average_ma(), 0.05 * b.average_ma());
+  CHECK_NEAR(e.time_left_h(NAN), b.soc / 100 * 920 / b.average_ma(), 0.05 * 920 / b.average_ma());
+  while (b.soc > 3) {
+    const float soc = b.soc;
+    CHECK_NEAR(b.start(), soc, 2);
+  }
+  // it moves twice as often now: the average follows without a new discharge
+  b.charge();
+  CHECK(e.learned().cycles == 2);
+  b.awake_s = 12;
+  b.discharge(2);
+  b.charge();
+  CHECK(e.learned().cycles == 3);
+  CHECK_NEAR(e.learned().sleep_ma, 0.6, 0.12);            // two rhythms tell the two currents apart
+  CHECK_NEAR(e.learned().awake_ma, 50, 5);
+}
+
+// Real case — Move Sensor BLE, 920 mAh: percent by the voltage over a whole discharge, hours since the charge.
+static void test_counter_real_discharge() {
+  static const float D[][2] = {
+      {0, 93},   {1, 87},   {14, 86},  {17, 80},  {89, 79},  {105, 78}, {108, 74}, {201, 73}, {202, 71}, {211, 70},
+      {226, 69}, {242, 68}, {249, 67}, {264, 66}, {272, 65}, {279, 64}, {317, 63}, {321, 61}, {353, 60}, {355, 59},
+      {357, 58}, {359, 49}, {360, 48}, {395, 47}, {402, 46}, {405, 45}, {407, 44}, {414, 43}, {419, 42}, {425, 41},
+      {426, 35}, {436, 34}, {442, 29}, {453, 24}, {468, 26}, {488, 25}, {489, 24}, {490, 23}, {496, 22}, {500, 21},
+      {501, 20}, {502, 19}, {503, 18}, {505, 17}, {506, 16}, {508, 15}, {509, 14}, {510, 12}, {511, 11}, {512, 10},
+      {514, 9},  {515, 8},  {516, 7},  {518, 7}};
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  b.period_s = 180;
+  b.awake_s = 2.3f;
+  b.charge();
+  const int64_t t0 = b.t;
+  for (size_t i = 1; i < sizeof(D) / sizeof(D[0]);) {
+    const float h = (float) (b.t - t0) / 3600000.0f;
+    if (h >= D[i][0]) {
+      i++;
+      continue;
+    }
+    const float k = (h - D[i - 1][0]) / (D[i][0] - D[i - 1][0]);
+    b.start(voltage_from_pct(e.cfg.curve, D[i - 1][1] + k * (D[i][1] - D[i - 1][1])));
+  }
+  CHECK(e.learned().cycles == 0);
+  b.soc = 7;
+  b.charge();
+  const Learned &l = e.learned();
+  CHECK(l.cycles == 1);
+  CHECK_NEAR(l.last.hours() / 24, 21.6, 0.3);
+  CHECK_NEAR(l.last.p, 7, 1.5);                           // the end is the lowest point, not the first charger readings
+  CHECK(l.last.p0 >= 85);
+  for (int k = 0; k < 20 * 24; k++) b.start(4.12f);       // right after the charge
+  CHECK(e.average_ma() > 1.2f && e.average_ma() < 1.6f);
+  CHECK(e.time_left_h(NAN) / 24 > 23 && e.time_left_h(NAN) / 24 < 31);
+}
+
+// Flat battery: RTC memory is gone, the flash copy goes on. Charged while it was off or not.
+static void test_counter_restore() {
+  Saved flash;
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  int saves = 0;
+  b.charge();
+  while (b.soc > 0) {
+    b.start();
+    if (e.save_due()) {
+      flash = e.to_save();
+      saves++;
+    }
+  }
+  CHECK(saves > 600 && saves < 800);                      // once an hour, 731 h
+  const uint32_t wakes = e.running().wakes;
+  CHECK(flash.run.wakes + 14 > wakes);
+
+  State s2;                                               // power is back with the charger
+  Estimator e2(counter_cfg(), &s2);
+  CHECK(e2.restore(flash));
+  e2.count_start();
+  Board b2(e2);
+  b2.soc = 10;
+  b2.charge();
+  CHECK(e2.learned().cycles == 1);
+  CHECK(e2.learned().last.wakes == flash.run.wakes || e2.learned().last.wakes == flash.run.wakes + 1);
+  CHECK(e2.learned().last.p < 2);
+  CHECK(e2.save_due());
+
+  State s3;                                               // charged with the board off: full at the first reading
+  Estimator e3(counter_cfg(), &s3);
+  CHECK(e3.restore(flash));
+  e3.count_start();
+  e3.update_voltage(4.13f, 5000);
+  CHECK(e3.learned().cycles == 1);
+  CHECK(e3.running().running() && e3.running().p0 > 95);
+
+  Saved half;                                             // only a restart halfway: goes on
+  State s4;
+  Estimator e4(counter_cfg(), &s4);
+  Board b4(e4);
+  b4.charge();
+  b4.discharge(50);
+  half = e4.to_save();
+  State s5;
+  Estimator e5(counter_cfg(), &s5);
+  CHECK(e5.restore(half));
+  e5.count_start();
+  const float p = e5.update_voltage(b4.v() + 0.015f, 5000);   // not smoothed yet
+  CHECK_NEAR(p, 57, 1);                                   // by the voltage: nothing learned yet
+  CHECK(e5.learned().cycles == 0 && e5.running().wakes == half.run.wakes + 1);
+
+  Saved junk;
+  CHECK(!e5.restore(junk));
+  CHECK(e5.running().wakes == half.run.wakes + 1);
+}
+
+// Wi-Fi pulls the voltage down for an hour and it comes back: still the same discharge.
+static void test_counter_sag() {
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  b.charge();
+  for (int d = 0; b.soc > 3; d++) {
+    for (int k = 0; k < 12 * 24 && b.soc > 3; k++) {
+      b.sag_v = (d % 3 == 1 && k < 12) ? 0.05f : (k < 24 && d % 3 == 1 ? 0.02f : 0);
+      b.start();
+    }
+  }
+  CHECK(e.learned().cycles == 0);
+  CHECK(e.running().p0 > 98);
+  CHECK_NEAR(e.running().hours(), 920 * 0.97 / b.average_ma(), 8);
+}
+
+// A load the device knows about does not spoil the sleep current.
+static void test_counter_load() {
+  float learned[2];
+  for (int known = 0; known < 2; known++) {
+    State st;
+    Estimator e(counter_cfg(), &st);
+    Board b(e);
+    b.charge();
+    for (int k = 0; b.soc > 2; k++) {
+      const bool wifi = k % (12 * 24 * 3) == 100;         // 5 min of Wi-Fi every 3 days
+      b.awake_s = wifi ? 299 : 4;
+      if (wifi && known) {
+        b.load_ma = 100;
+        b.start();
+        b.load_ma = 0;
+      } else if (wifi) {
+        b.awake_ma = 150;
+        b.start();
+        b.awake_ma = 50;
+      } else {
+        b.start();
+      }
+    }
+    b.charge();
+    CHECK(e.learned().cycles == 1);
+    b.awake_s = 4;
+    learned[known] = (e.learned().sleep_ma * 296 + e.learned().awake_ma * 4) / 300;
+  }
+  CHECK_NEAR(learned[1], (0.6 * 296 + 50 * 4) / 300, 0.04);
+  CHECK(learned[0] > learned[1]);
+}
+
+// Noise and a curve that is off: the percent never rises between charges and stays closer than the curve alone.
+static void test_counter_percent() {
+  std::mt19937 rng(7);
+  std::normal_distribution<float> noise(0, 0.006f);
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  auto off = [](float soc) { return 0.025f * std::sin(soc / 100 * 2 * 3.14159f); };   // this cell is not the table
+  double err = 0, err_curve = 0;
+  for (int c = 0; c < 3; c++) {
+    b.charge();
+    float prev = 101;
+    int k = 0;
+    while (b.soc > 1) {
+      const float soc = b.soc, p = b.start(b.v() + off(soc) + noise(rng));
+      if (++k > 6) {
+        CHECK(p <= prev);
+        prev = p;
+      }
+      if (c == 2) {
+        err += (p - soc) * (p - soc);
+        err_curve += (e.true_percent() - soc) * (e.true_percent() - soc);
+      }
+    }
+  }
+  CHECK(e.learned().cycles == 2);
+  CHECK(err < 0.4 * err_curve);
+
+  Config c = counter_cfg();                               // counted, but the percent is left alone
+  c.counter_percent = false;
+  Config plain = c;
+  plain.counter = false;
+  State s1, s2;
+  Estimator e1(c, &s1), e2(plain, &s2);
+  Board b1(e1), b2(e2);
+  b1.charge();
+  b2.charge();
+  while (b1.soc > 1) CHECK(b1.start() == b2.start());
+  CHECK(s1.run.wakes > 1000 && s2.run.wakes == 0);
+}
+
+// 100 different boards and cells: the curve of the cell is not the table, the capacity is not the label, the
+// currents are not the start values, some days Wi-Fi is on. The counter must halve the error of the percent.
+static void test_counter_cells() {
+  static const int CELLS = 100, CYCLES = 3;
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<float> U(0, 1);
+  std::normal_distribution<float> N(0, 1);
+  const Curve curve = builtin_curve(Chemistry::LIPO);
+  double err[CYCLES] = {0}, err_curve[CYCLES] = {0};
+  int n[CYCLES] = {0};
+  for (int cell = 0; cell < CELLS; cell++) {
+    float a[4];
+    auto rest_v = [&](float soc) {
+      float off = 0;
+      for (int k = 0; k < 4; k++) off += a[k] * std::sin((float) (k + 1) * 3.14159f * soc / 100);
+      return voltage_from_pct(curve, soc) + off * std::min(1.0f, std::min(soc / 8, (100 - soc) / 5 + 0.3f));
+    };
+    for (bool falls = false; !falls;) {                   // the rest voltage of a real cell only falls
+      for (float &x : a) x = 0.016f * N(rng);
+      falls = true;
+      for (int p = 0; p < 100; p++) falls = falls && rest_v(p + 1) - rest_v(p) > 0.0004f;
+    }
+    State st;
+    Estimator e(counter_cfg(), &st);
+    Board b(e);
+    b.cap = 920 * (0.85f + 0.2f * U(rng));
+    b.sleep_ma = 0.05f * std::pow(24.0f, U(rng));         // 0.05-1.2 mA
+    const float awake_ma = 30 + 40 * U(rng), awake_s = 2 + 6 * U(rng);
+    b.charge();
+    for (int c = 0; c < CYCLES; c++) {
+      float relax = 0.03f, sag = 0, busy = 1;
+      int wifi = 0, k = 0;
+      while (b.soc > 0) {
+        if (k % 288 == 0) {                               // a new day
+          busy = 0.7f + 0.6f * U(rng);
+          if (U(rng) < 0.15f) wifi = 2 + (int) (10 * U(rng));
+        }
+        b.awake_s = wifi > 0 ? 299 : awake_s * busy;
+        b.awake_ma = awake_ma;
+        b.load_ma = wifi > 0 ? 60 : 0;
+        if (wifi > 0) sag = 0.04f;
+        if (wifi > 0) wifi--;
+        const float soc = b.soc, p = b.start(rest_v(soc) + relax - sag + 0.006f * N(rng));
+        relax *= 0.96f;
+        sag *= 0.92f;
+        if (++k > 24) {
+          err[c] += (p - soc) * (p - soc);
+          err_curve[c] += (e.true_percent() - soc) * (e.true_percent() - soc);
+          n[c]++;
+        }
+      }
+      b.load_ma = 0;
+      b.awake_s = 4;
+      b.charge();
+      CHECK((int) e.learned().cycles == c + 1);
+    }
+  }
+  for (int c = 0; c < CYCLES; c++) {
+    err[c] = std::sqrt(err[c] / n[c]);
+    err_curve[c] = std::sqrt(err_curve[c] / n[c]);
+    std::printf("counter, %d cells, discharge %d: percent off by %.1f (voltage alone %.1f)\n", CELLS, c + 1, err[c],
+                err_curve[c]);
+  }
+  CHECK(err[0] < 1.05 * err_curve[0]);                    // nothing learned yet: as good as before
+  CHECK(err[1] < 0.6 * err_curve[1]);
+  CHECK(err[2] < 0.55 * err_curve[2]);
+}
+
+// Start values that were measured: the counter is used from the first discharge.
+static void test_counter_measured() {
+  Config c = counter_cfg();
+  c.sleep_ma = 0.65f;
+  c.awake_ma = 46;
+  c.start_err = 0.15f;
+  State st;
+  Estimator e(c, &st);
+  Board b(e);
+  b.charge();
+  for (int k = 0; k < 12 * 24 + 6; k++) b.start();
+  CHECK_NEAR(e.average_ma(), b.average_ma(), 0.08 * b.average_ma());
+  CHECK_NEAR(e.time_left_h(NAN), b.soc / 100 * 920 / b.average_ma(), 0.08 * 920 / b.average_ma());
+  double err = 0, err_curve = 0;
+  while (b.soc > 1) {
+    const float soc = b.soc, p = b.start(b.v() + 0.02f);   // a cell 20 mV above the table
+    err += (p - soc) * (p - soc);
+    err_curve += (e.true_percent() - soc) * (e.true_percent() - soc);
+  }
+  CHECK(err < 0.4 * err_curve);
+
+  // a guess is not shown and not used while the fall of the percent is known
+  State s2;
+  Estimator e2(counter_cfg(), &s2);
+  Board b2(e2);
+  b2.charge();
+  while (b2.soc > 50) {
+    const float p = b2.start();
+    CHECK(p == s2.pct_volt);
+  }
+  CHECK_NEAR(e2.time_left_h(NAN), s2.percent / s2.rate_pct_h, 1e-3);
+}
+
+static void test_counter_without() {
+  // no capacity or no clock: the curve, and the rate since the charge for the time left
+  Config c = counter_cfg();
+  c.capacity_mah = 0;
+  Config plain = c;
+  plain.counter = false;
+  State s1, s2;
+  Estimator e1(c, &s1), e2(plain, &s2);
+  Board b1(e1), b2(e2);
+  b1.charge();
+  b2.charge();
+  while (b1.soc > 60) CHECK(b1.start() == b2.start());
+  CHECK(std::isnan(e1.average_ma()));
+  CHECK(e1.time_left_h(NAN) > 0);
+  CHECK_NEAR(e1.time_left_h(NAN), e2.time_left_h(NAN), 1e-3);
+  CHECK(!e2.save_due());
+
+  State s3;
+  Estimator e3(counter_cfg(), &s3);
+  for (int k = 0; k < 50; k++) e3.update_voltage(3.9f);
+  CHECK_NEAR(s3.percent, 64, 1);
+  CHECK(!e3.running().running());
+
+  // other start values in the config: learned anew
+  State s4;
+  Estimator e4(counter_cfg(), &s4);
+  Board b4(e4);
+  b4.charge();
+  b4.discharge(5);
+  b4.charge();
+  CHECK(e4.learned().cycles == 1);
+  e4.cfg.sleep_ma = 0.3f;
+  b4.start();
+  CHECK(e4.learned().cycles == 0 && e4.learned().sleep_ma == 0.3f);
+}
+
 int main() {
   test_curves();
   test_sensor_equivalence();
@@ -593,6 +1016,16 @@ int main() {
   test_full_hold();
   test_full_hold_not_full();
   test_full_hold_recharge_and_no_clock();
+  test_counter_times();
+  test_counter_learns();
+  test_counter_real_discharge();
+  test_counter_restore();
+  test_counter_sag();
+  test_counter_load();
+  test_counter_percent();
+  test_counter_cells();
+  test_counter_measured();
+  test_counter_without();
   std::printf("%s: %d checks, %d failed\n", g_fail ? "FAILED" : "OK", g_checks, g_fail);
   return g_fail ? 1 : 0;
 }

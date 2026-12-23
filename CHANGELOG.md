@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.0 — unreleased
+
+- Charge counter without a current sensor (voltage only, `charge_detect`): `counter:`. Counts the time asleep and
+  awake from charge to charge, compares it with what the battery gave and corrects the two currents after every
+  discharge. After the first one the percent is the counter corrected by the voltage, and `time_left` comes from
+  the learned consumption. Until then nothing changes. On 100 model cells: percent off by 4.7 % by the voltage
+  alone, 2.3 % after one discharge, 2.1 % after two.
+- Outputs of the counter: `average_current`, `on_battery` (hours since the charge), `starts`, `start_time` (average
+  length of a start), `last_discharge` (percent, days, starts, average current). In lambdas `discharge()`,
+  `last_discharge()`, `learned()`, `average_ma()`, `set_load(mA)` for Wi-Fi and the like, `add_charge(mAh)`.
+- The counter is kept in flash once an hour: a flat battery clears RTC memory exactly at the end of a discharge.
+- ESP32: the clock is the RTC timer itself (ESP-IDF 5.5 and newer), so setting the date no longer ends the full-charge
+  hold early or spoils the discharge rate.
+- RTC state magic `LiB5` (struct grew): the deep-sleep state starts over once after the update.
+
 ## 1.3.0 — 2026-11-24
 
 - Full charge = 100 % (voltage only, `charge_detect`): a charge that reached the top of the charge ends at

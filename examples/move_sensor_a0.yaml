@@ -87,6 +87,19 @@ li_battery:
   resume: 3.65
   restore: rtc                      # smoothing and levels survive deep sleep
   charge_detect: true               # 1.2.0: on the charger? (no charge-status pin) + discharge rate
+  counter:                          # 1.4.0: charge counted from the time asleep / awake, learns from every discharge
+    sleep_current: 70uA             # ESP32-C3 44 uA + PIR 20 uA + divider 2 uA: a guess to start from
+    awake_current: 35mA
+    average_current:
+      name: Battery average current
+    on_battery:
+      name: Battery time since charge
+    starts:
+      name: Battery starts since charge
+    start_time:
+      name: Battery length of a start
+    last_discharge:
+      name: Battery last discharge
   percent:
     name: Battery
   charging:

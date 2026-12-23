@@ -134,6 +134,39 @@ stateDiagram-v2
   Rest --> Rest : percent = curve(V + I·R)<br/>last_idle_soc updated
 ```
 
+## Charge counter
+
+With `counter:` (voltage only, no current sensor). Two currents describe the device: asleep and awake. The time
+in each state is known exactly, the currents are not — every discharge says what their sum must have been.
+
+```mermaid
+sequenceDiagram
+  participant B as Board
+  participant LB as LiBattery
+  participant E as Estimator (core)
+  participant F as RTC memory / flash
+  Note over B,F: start after deep sleep: the RTC clock says how long it slept
+  LB->>E: count_sleep(ms), starts + 1
+  B->>LB: process_voltage(V)
+  LB->>E: count_awake(…), update_voltage(V)
+  E->>E: used = sleep_ma × h asleep + awake_ma × h awake + known loads
+  E->>E: percent = counter ⊕ voltage, weighted by their errors (± 35 mV of the curve)
+  E-->>LB: percent, average current, time left
+  LB->>F: state in RTC memory, a copy in flash once an hour
+  B->>LB: on_safe_shutdown(): time awake up to here
+  Note over B,F: charged again: charger voltage, or 8 % above everything seen in the last day
+  E->>E: taken = capacity × percent drop, down to the lowest point → correct both currents (a Kalman step)
+  E->>F: learned currents and the last discharge, a new one starts
+```
+
+- The end of a discharge is its lowest point: when a charger is recognised, the voltage is already up.
+- One discharge fixes the average current; which of the two states takes how much becomes clear when the device
+  lives at a different rhythm (more or fewer starts).
+- Of the two currents the less certain one moves more. A result far outside the expected error means that the
+  device has changed: the battery is believed, not the old values.
+- A flat battery clears RTC memory exactly when a discharge ends, so the counter lives in flash too. After a
+  restart it goes on from there; at most an hour of counting is lost.
+
 ## Levels
 
 ```mermaid
