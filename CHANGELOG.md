@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.4.0 — unreleased
+## 1.4.0 — 2026-12-23
 
 - Charge counter without a current sensor (voltage only, `charge_detect`): `counter:`. Counts the time asleep and
   awake from charge to charge, compares it with what the battery gave and corrects the two currents after every
