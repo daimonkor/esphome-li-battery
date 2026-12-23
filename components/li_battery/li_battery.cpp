@@ -10,6 +10,7 @@
 
 #ifdef USE_ESP32
 #include <esp_attr.h>
+#include <esp_system.h>
 #if __has_include(<esp_rtc_time.h>)
 #include <esp_rtc_time.h>
 #define LI_BATTERY_RTC_CLOCK
@@ -87,6 +88,9 @@ void LiBattery::setup() {
       this->est_.count_start();
     }
     this->count_();
+#ifdef USE_ESP32
+    this->register_restart_();
+#endif
   }
 
   if (this->voltage_ != nullptr && !this->has_current_input_()) {
@@ -141,7 +145,7 @@ void LiBattery::count_() {
   const uint32_t now = millis(), dt = now - this->counted_;
   this->counted_ = now;
   this->est_.count_awake(dt);
-  this->est_.count_mah(this->load_ma_ * dt / 3600000.0f);
+  this->est_.count_load(this->est_.load_ma, dt);
   this->state_->cnt_ms = now_ms();
 }
 
@@ -152,7 +156,9 @@ void LiBattery::save_() {
 
 void LiBattery::set_load(float ma) {
   this->count_();   // up to now with the old load
-  this->load_ma_ = ma > 0 ? ma : 0;
+  this->est_.load_ma = ma > 0 ? ma : 0;
+  if (this->time_left_s_ != nullptr && this->state_ != nullptr && this->est_.cfg.charge_detect)
+    this->time_left_s_->publish_state(this->est_.time_left_h(this->last_i_));   // another mode, another time
 }
 
 void LiBattery::set_sleep_current(float ma) {
@@ -164,6 +170,25 @@ void LiBattery::set_sleep_current(float ma) {
 void LiBattery::add_charge(float mah) {
   if (this->state_ != nullptr) this->est_.count_mah(mah);
 }
+
+#ifdef USE_ESP32
+// Before a restart (an update, a reboot): the counter goes to flash, whatever was counted since the last copy.
+// Called by esp_restart(), not by the deep sleep — that keeps RTC memory and would only wear the flash.
+static LiBattery *restart_list = nullptr;
+void LiBattery::before_restart_() {
+  for (LiBattery *b = restart_list; b != nullptr; b = b->next_) {
+    b->count_();
+    b->save_();
+  }
+  global_preferences->sync();
+}
+void LiBattery::register_restart_() {
+  if (restart_list == nullptr && esp_register_shutdown_handler(&LiBattery::before_restart_) != ESP_OK)
+    ESP_LOGW(TAG, "counter: a restart will lose what was counted since the last copy");
+  this->next_ = restart_list;
+  restart_list = this;
+}
+#endif
 
 void LiBattery::on_safe_shutdown() {
   if (this->state_ == nullptr) return;   // safe mode: setup() was not called
@@ -226,7 +251,8 @@ void LiBattery::process_(float v, float i) {
     if (this->est_.cfg.counter_current) {
       ESP_LOGI(TAG, "learned: capacity %.0f mAh, %.3f mA asleep", st.learned.cap_mah, st.learned.sleep_ma);
     } else {
-      ESP_LOGI(TAG, "learned: %.3f mA asleep, %.1f mA awake", st.learned.sleep_ma, st.learned.awake_ma);
+      ESP_LOGI(TAG, "learned: %.3f mA asleep, %.1f mA awake, loads x%.2f", st.learned.sleep_ma, st.learned.awake_ma,
+               st.learned.load_k);
     }
   }
   if (this->est_.save_due()) this->save_();
@@ -315,8 +341,8 @@ void LiBattery::dump_config() {
       if (c.counter_current) {
         ESP_LOGCONFIG(TAG, "    Learned from %" PRIu32 " discharges", l.cycles);
       } else {
-        ESP_LOGCONFIG(TAG, "    Learned from %" PRIu32 " discharges: %.3f mA asleep, %.1f mA awake", l.cycles, l.sleep_ma,
-                      l.awake_ma);
+        ESP_LOGCONFIG(TAG, "    Learned from %" PRIu32 " discharges: %.3f mA asleep, %.1f mA awake, loads x%.2f", l.cycles,
+                      l.sleep_ma, l.awake_ma, l.load_k);
       }
       ESP_LOGCONFIG(TAG, "    Last discharge: %s", this->cycle_str_(l.last).c_str());
     }

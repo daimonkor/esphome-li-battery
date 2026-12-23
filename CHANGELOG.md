@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.0 — 2026-12-23
+
+- The current of a load (`set_load()`, e.g. Wi-Fi) is learned like the currents asleep and awake: the mA given are only
+  the start value (+-50 %). `learned().load_k` is how many times more or less it really takes, `discharge().load_h()`
+  how long it was on.
+- While a load is on, `time_left` is the time left in this mode; `loaded_ma()` is the current in it.
+- The counter is also saved before a restart (`esp_restart()`: an update, a reboot). It used to go back to the last
+  copy, up to an hour. The deep sleep still does not write to flash.
+- Struct change: state magic `LiB8` / `LiC4`, the counter starts over once after the update.
+
 ## 1.5.1 — 2026-12-23
 
 - `set_sleep_current(mA)`: if something measured the current during the deep sleep (an INA226 left on), it is counted

@@ -40,6 +40,7 @@ struct Board {
     if (!from_sleep)
       for (auto &s : rtc_states) s = State();
     rtc_used = 0;
+    restart_list = nullptr;   // a new program
     pass(BOOT_MS);
     world::millis = 0;
     bat = std::make_unique<LiBattery>();
@@ -76,6 +77,7 @@ struct Board {
   }
   void restart() {
     bat->on_safe_shutdown();
+    if (counter) world::on_restart();
     boot(false);
   }
   void power_loss() {   // no goodbye; the RTC clock starts over
@@ -178,10 +180,47 @@ static void test_load() {
   b.bat->set_load(0);
   b.pass(1800000);
   b.bat->process_voltage(3.9f);
-  CHECK_NEAR(b.bat->discharge().extra_mah, 60, 0.1);
+  CHECK_NEAR(b.bat->discharge().load_mah, 60, 0.1);
+  CHECK_NEAR(b.bat->discharge().load_h(), 1, 0.01);
   CHECK_NEAR(b.bat->discharge().awake_h(), 1.5, 0.01);
   b.bat->add_charge(5);
-  CHECK_NEAR(b.bat->discharge().extra_mah, 65, 0.1);
+  CHECK_NEAR(b.bat->discharge().extra_mah, 5, 0.1);
+}
+
+// An update of the firmware loses nothing; going to sleep does not write to flash.
+static void test_restart_keeps() {
+  world::flash.clear();
+  Board b;
+  b.boot(false);
+  b.charge();
+  for (int k = 0; k < 5; k++) b.start(b.v());
+  const int writes = world::flash_writes;
+  b.start(b.v());
+  b.start(b.v());
+  CHECK(world::flash_writes == writes);
+  const float h = b.bat->discharge().hours();
+  const uint32_t wakes = b.bat->discharge().wakes;
+  CHECK(h > 0.4f);
+  b.pass(60000);
+  b.restart();
+  CHECK_NEAR(b.bat->discharge().hours(), h + 60.0 / 3600, 0.001);
+  CHECK(b.bat->discharge().wakes == wakes + 1);
+}
+
+// With Wi-Fi on the time left is the time in this mode.
+static void test_time_left_in_mode() {
+  world::flash.clear();
+  Board b;
+  b.boot(false);
+  b.charge();
+  b.discharge(80);
+  CHECK(std::isnan(b.bat->loaded_ma()));
+  const float days = b.time_left.state;
+  b.bat->set_load(60);
+  CHECK_NEAR(b.time_left.state, b.percent.state / 100 * 920 / b.bat->loaded_ma(), 0.01);
+  CHECK(b.time_left.state < days / 3);
+  b.bat->set_load(0);
+  CHECK_NEAR(b.time_left.state, days, 0.5);
 }
 
 static void test_off_and_safe_mode() {
@@ -268,6 +307,8 @@ int main() {
   test_load();
   test_meter();
   test_sleep_current();
+  test_restart_keeps();
+  test_time_left_in_mode();
   test_off_and_safe_mode();
   std::printf("%s: component, %d checks, %d failed\n", g_fail ? "FAILED" : "OK", g_checks, g_fail);
   return g_fail ? 1 : 0;

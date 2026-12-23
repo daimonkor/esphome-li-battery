@@ -20,8 +20,15 @@ inline uint32_t millis = 0;                                   // since the start
 inline uint64_t rtc_us = 0;                                   // since power-on, goes on in deep sleep
 inline std::map<uint32_t, std::vector<uint8_t>> flash;        // preferences
 inline int flash_writes = 0;
+inline void (*on_restart)() = nullptr;                       // what esp_restart() calls
 }  // namespace world
 
+using esp_err_t = int;
+static constexpr esp_err_t ESP_OK = 0;
+inline esp_err_t esp_register_shutdown_handler(void (*f)()) {
+  world::on_restart = f;
+  return ESP_OK;
+}
 inline uint64_t esp_rtc_get_time_us() { return world::rtc_us; }
 
 #define ESP_LOGD(tag, ...) (void) (tag)
@@ -75,6 +82,7 @@ class ESPPreferenceObject {
 };
 struct ESPPreferences {
   template<typename T> ESPPreferenceObject make_preference(uint32_t key, bool) { return ESPPreferenceObject(key); }
+  bool sync() { return true; }
 };
 inline ESPPreferences preferences;
 inline ESPPreferences *global_preferences = &preferences;

@@ -19,7 +19,7 @@ be changed from Home Assistant.
 
 ```yaml
 external_components:
-  - source: github://daimonkor/esphome-li-battery@v1.5.1
+  - source: github://daimonkor/esphome-li-battery@v1.6.0
     components: [li_battery]
 ```
 
@@ -169,8 +169,9 @@ can be trusted, and `time_left` comes from the learned consumption, right after 
 
 It is a calculation, not a measurement. The mA are as right as `capacity` is; the percent and the time left
 hardly depend on it. A big load that is on now and then has to be reported: `id(bat).set_load(60)` when Wi-Fi
-comes on (mA on top of `awake_current`), `set_load(0)` when it goes off. A discharge of less than 20 % teaches
-nothing. The data is kept in flash (once an hour), because a flat battery clears RTC memory. ESP32 only; with
+comes on (mA on top of `awake_current`), `set_load(0)` when it goes off. What it really takes is learned too, and
+while it is on, `time_left` is the time in this mode. A discharge of less than 20 % teaches nothing. The data is
+kept in flash (once an hour and before a restart), because a flat battery clears RTC memory. ESP32 only; with
 `deep_sleep` it needs `restore: rtc`.
 
 **Charge counter with a current or power sensor** (1.5.0): the same `counter:`, without `charge_detect`. The

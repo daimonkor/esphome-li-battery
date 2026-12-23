@@ -590,6 +590,7 @@ struct Board {
   float soc = 100, cap = 920;
   float sleep_ma = 0.6f, awake_ma = 50;
   float awake_s = 4, load_ma = 0, sag_v = 0;
+  float load_said = 1;                    // what the config says of the load, as a part of the truth
   float period_s = 300;
 
   explicit Board(Estimator &est) : e(est) {}
@@ -600,7 +601,7 @@ struct Board {
     t += (int64_t) (period_s * 1000);
     const float p = e.update_voltage(volt, t);
     e.count_awake((int64_t) (awake_s * 1000) - e.cfg.boot_ms);
-    if (load_ma > 0) e.count_mah(load_ma * awake_s / 3600);
+    if (load_ma > 0) e.count_load(load_ma * load_said, (int64_t) (awake_s * 1000));
     soc -= (sleep_ma * (period_s - awake_s) + (awake_ma + load_ma) * awake_s) / 3600 / cap * 100;
     if (soc < 0) soc = 0;
     return p;
@@ -814,6 +815,56 @@ static void test_counter_load() {
   }
   CHECK_NEAR(learned[1], (0.6 * 296 + 50 * 4) / 300, 0.04);
   CHECK(learned[0] > learned[1]);
+}
+
+// The current of a load is learned too: Wi-Fi takes 100 mA, the config says 60. And with it on the time left is hours.
+static void test_counter_load_learned() {
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  b.load_said = 0.6f;
+  for (int cycle = 0; cycle < 4; cycle++) {
+    b.charge();
+    for (int k = 0; b.soc > 2; k++) {
+      const bool wifi = k % (12 * 24 * 4) < 12;           // an hour of Wi-Fi every 4 days
+      b.load_ma = wifi ? 100 : 0;
+      b.awake_s = wifi ? 299 : 4;
+      b.start();
+    }
+    b.load_ma = 0;
+    b.awake_s = 4;
+  }
+  b.charge();
+  const Learned &l = e.learned();
+  printf("load learned: %.3f mA asleep, %.1f awake, x%.2f (1.67)\n", l.sleep_ma, l.awake_ma, l.load_k);
+  CHECK(l.cycles == 4);
+  CHECK(l.load_k > 1.2f && l.load_k < 2.1f);
+  CHECK_NEAR(l.awake_ma + l.load_k * 60, 150, 25);
+  for (int k = 0; k < 12 * 48; k++) b.start();            // two days on the battery
+  CHECK(std::isnan(e.loaded_ma()));
+  const float days = e.time_left_h(NAN) / 24;
+  e.load_ma = 60;
+  const float hours = e.time_left_h(NAN);
+  CHECK_NEAR(hours, e.st->percent / 100 * b.cap / 150, 1.5);
+  CHECK(days * 24 > hours * 5);
+  e.load_ma = 0;
+  CHECK_NEAR(e.time_left_h(NAN) / 24, days, 0.01);
+}
+
+// Without loads their current stays as it was set, also when a discharge is far off.
+static void test_counter_load_unused() {
+  State st;
+  Estimator e(counter_cfg(), &st);
+  Board b(e);
+  b.sleep_ma = 5;
+  for (int cycle = 0; cycle < 3; cycle++) {
+    b.charge();
+    while (b.soc > 2) b.start();
+  }
+  b.charge();
+  CHECK(e.learned().cycles == 3);
+  CHECK_NEAR(e.learned().load_k, 1, 1e-6);
+  CHECK(e.learned().v_kk < 0.3f);
 }
 
 // Noise and a curve that is off: the percent never rises between charges and stays closer than the curve alone.
@@ -1250,6 +1301,8 @@ int main() {
   test_counter_restore();
   test_counter_sag();
   test_counter_load();
+  test_counter_load_learned();
+  test_counter_load_unused();
   test_counter_percent();
   test_counter_cells();
   test_counter_measured();

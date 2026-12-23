@@ -203,7 +203,8 @@ struct Cycle {
   float p0 = -1;                   // percent at the start, -1 = nothing is being counted
   float s0 = 0;                    // its error, %
   float p = -1;                    // the last percent by the voltage
-  float extra_mah = 0;             // known loads on top of the awake current; with a current sensor: all it measured
+  float extra_mah = 0;             // known one-off consumption; with a current sensor: all it measured
+  float load_mah = 0;              // loads on top of the awake current (1.6.0), at the currents the config says
   float wh = 0;                    // with a current sensor: energy it measured
   float sleep_vh = 0;              //   and volts x hours asleep (the energy of the sleep current)
   float cp = -1;                   //   percent of the last point the capacity was learned from
@@ -211,18 +212,22 @@ struct Cycle {
   uint32_t wakes = 0;              // starts of the board
   int64_t sleep_ms = 0, awake_ms = 0;
   int64_t slept_ms = 0;            // asleep with the current measured: not in sleep_ms
+  int64_t load_ms = 0;             // awake with a load on, part of awake_ms
 
   bool running() const { return p0 >= 0; }
   float hours() const { return (float) ((double) (sleep_ms + awake_ms + slept_ms) / 3600000.0); }
   float sleep_h() const { return (float) ((double) sleep_ms / 3600000.0); }
   float awake_h() const { return (float) ((double) awake_ms / 3600000.0); }
+  float load_h() const { return (float) ((double) load_ms / 3600000.0); }
   float awake_s() const { return wakes ? (float) ((double) awake_ms / 1000.0 / wakes) : NAN; }   // one start, average
 };
 
-// What the discharges have taught: the currents of the two states and how well they are known.
+// What the discharges have taught: the currents and how well they are known.
 struct Learned {
   float sleep_ma = -1, awake_ma = -1;       // -1 = not set yet
   float v_ss = 0, v_sa = 0, v_aa = 0;       // covariance, mA^2
+  float load_k = 1;                         // loads really take this many times what set_load() says
+  float v_kk = 0, v_sk = 0, v_ak = 0;       //   its variance and covariances
   float cfg_sleep = -1, cfg_awake = -1;     // start values they came from; other values in the config = start over
   uint32_t cycles = 0;                      // discharges learned from
   float cap_mah = 0, cfg_cap = 0;           // with a current sensor: real capacity; 0 = not in use
@@ -231,7 +236,7 @@ struct Learned {
 };
 
 // Kept in flash: the battery goes flat exactly at the end of a discharge, and RTC memory with it.
-static constexpr uint32_t SAVED_MAGIC = 0x4C694333u;  // "LiC3"
+static constexpr uint32_t SAVED_MAGIC = 0x4C694334u;  // "LiC4"
 struct Saved {
   uint32_t magic = 0;
   Learned learned;
@@ -241,9 +246,10 @@ struct Saved {
 // Everything that has to survive deep sleep (kept in RTC memory with `restore: rtc`).
 // 1.2.0: "LiB2" — the struct grew (charge detection); 1.2.1: "LiB3" (top-of-charge tracking);
 // 1.3.0: "LiB4" (full-charge hold); 1.4.0: "LiB5" (charge counter);
-// 1.5.0: "LiB6" (counter with a current sensor); 1.5.1: "LiB7" (measured current asleep).
+// 1.5.0: "LiB6" (counter with a current sensor); 1.5.1: "LiB7" (measured current asleep);
+// 1.6.0: "LiB8" (learned loads).
 // An old RTC copy after an OTA is dropped once.
-static constexpr uint32_t STATE_MAGIC = 0x4C694237u;  // "LiB7"
+static constexpr uint32_t STATE_MAGIC = 0x4C694238u;  // "LiB8"
 static constexpr uint8_t REPORT_MAX_N = 16;
 static constexpr int64_t HALF_DAY_MS = 12LL * 3600 * 1000;
 
@@ -412,7 +418,21 @@ class Estimator {
     st->run.awake_ms += ms;
     if (cfg.counter_current) st->pend_ms += ms;
   }
-  // a load on top of the awake current
+  // `ms` awake with a load of `ma` on top of the awake current (part of the time count_awake() got)
+  void count_load(float ma, int64_t ms) {
+    if (!cfg.counter || cfg.counter_current || !(ma > 0) || ms <= 0) return;
+    st->run.load_ms += ms;
+    st->run.load_mah += ma * (float) ((double) ms / 3600000.0);
+  }
+  // the load that is on now, mA (as set, not corrected); 0 = off
+  float load_ma = 0;
+  // The current while a load is on, mA: awake + the load, as the discharges have corrected them. NAN without one.
+  float loaded_ma() const {
+    if (!cfg.counter || cfg.counter_current || !(load_ma > 0) || st->learned.sleep_ma < 0) return NAN;
+    const Learned l = corrected_();
+    return l.awake_ma + l.load_k * load_ma;
+  }
+  // a known one-off consumption
   void count_mah(float mah) {
     if (cfg.counter && !cfg.counter_current && mah > 0) st->run.extra_mah += mah;
   }
@@ -427,17 +447,20 @@ class Estimator {
     if (t + w < (cfg.counter_current ? 1 : 24)) return NAN;
     float awake = c.running() ? c.awake_h() : 0, extra = c.running() ? c.extra_mah : 0;
     float asleep = c.running() ? c.sleep_h() : 0;    // where the current was not measured
+    float load = c.running() ? c.load_mah : 0;
     if (tz > 0) {
       awake += w * z.awake_h() / tz;
       asleep += w * z.sleep_h() / tz;
       extra += w * z.extra_mah / tz;
+      load += w * z.load_mah / tz;
     }
     awake /= t + w;
     asleep /= t + w;
     extra /= t + w;
+    load /= t + w;
     const Learned l = corrected_();
-    const float ma = l.sleep_ma * asleep + l.awake_ma * awake + extra;
-    const float var = l.v_ss * asleep * asleep + 2 * l.v_sa * awake * asleep + l.v_aa * awake * awake;
+    const float ma = l.sleep_ma * asleep + l.awake_ma * awake + l.load_k * load + extra;
+    const float var = state_var_(l, asleep, awake, load);
     return ma > 0 && var < 0.25f * ma * ma ? ma : NAN;   // known to better than 50 %
   }
   // taken from the battery in a discharge, mAh and Wh (Wh: with a current sensor)
@@ -584,6 +607,8 @@ class Estimator {
   float time_left_h(float i) const {
     if (std::isnan(i)) {
       if (st->charging || std::isnan(st->percent)) return NAN;
+      const float on = loaded_ma();                // Wi-Fi is on: hours, not days — as long as it stays on
+      if (on > 0) return st->percent / 100 * capacity_total_mah() / on;
       // the counter, once a discharge has taught it; until then the fall of the percent says more than start values
       const float ma = average_ma();
       if (ma > 0 && (trusted_() || !(st->rate_pct_h > 0)))
@@ -751,11 +776,16 @@ class Estimator {
   }
   // ... by the counter, and the part of its error that the currents do not explain
   static float count_mah_(const Learned &l, const Cycle &c) {
-    return l.sleep_ma * c.sleep_h() + l.awake_ma * c.awake_h() + c.extra_mah;
+    return l.sleep_ma * c.sleep_h() + l.awake_ma * c.awake_h() + l.load_k * c.load_mah + c.extra_mah;
+  }
+  static float state_var_(const Learned &l, float ts, float ta, float tk) {
+    return l.v_ss * ts * ts + l.v_aa * ta * ta + l.v_kk * tk * tk +
+           2 * (l.v_sa * ts * ta + l.v_sk * ts * tk + l.v_ak * ta * tk);
   }
   float count_var_(float mah, const Cycle &c) const {
-    const float a = cfg.counter_err * mah, b = 0.2f * c.extra_mah;
-    return a * a + b * b;
+    // a load is not the same all the time (Wi-Fi connecting, sending)
+    const float a = cfg.counter_err * mah, b = 0.2f * c.extra_mah, d = 0.1f * c.load_mah;
+    return a * a + b * b + d * d;
   }
 
   // Start values from the config; other values than last time = the currents are learned anew.
@@ -783,33 +813,55 @@ class Estimator {
     l.v_ss = s * s;
     l.v_sa = 0;
     l.v_aa = a * a;
+    l.load_k = 1;
+    l.v_kk = 0.25f;                // +-50 %
+    l.v_sk = l.v_ak = 0;
     l.cycles = 0;
   }
 
-  // One discharge took `mah` (error squared `var`) from the battery: move the two currents so that
-  // sleep_ma x hours asleep + awake_ma x hours awake explains it — the less certain one moves more (a Kalman step).
+  // One discharge took `mah` (error squared `var`) from the battery: move the currents so that
+  // sleep_ma x hours asleep + awake_ma x hours awake + load_k x the loads explains it — the less certain one
+  // moves more (a Kalman step).
   static void learn_(Learned &l, const Cycle &c, float mah, float var) {
-    const float ts = c.sleep_h(), ta = c.awake_h();
+    const float ts = c.sleep_h(), ta = c.awake_h(), tk = c.load_mah;
     const float y = mah - count_mah_(l, c);
-    float hs = l.v_ss * ts + l.v_sa * ta, ha = l.v_sa * ts + l.v_aa * ta;
-    float q = hs * ts + ha * ta;
+    float hs = l.v_ss * ts + l.v_sa * ta + l.v_sk * tk, ha = l.v_sa * ts + l.v_aa * ta + l.v_ak * tk,
+          hk = l.v_sk * ts + l.v_ak * ta + l.v_kk * tk;
+    float q = hs * ts + ha * ta + hk * tk;
     if (!(q > 0)) return;
     // more than 3 sigma off: the device is not what it was (or runs a load nobody counted) — believe the battery
     const float far = y * y / 9 - var;
     if (far > q) {
-      const float k = far / q;
+      const float k = far / q, r = sqrtf(k);
       l.v_ss *= k; l.v_sa *= k; l.v_aa *= k;
-      hs *= k; ha *= k;
-      q = far;
+      if (tk > 0) {
+        l.v_sk *= k; l.v_ak *= k; l.v_kk *= k;
+      } else {                       // the loads were off: nothing against them
+        l.v_sk *= r; l.v_ak *= r;
+      }
+      hs = l.v_ss * ts + l.v_sa * ta + l.v_sk * tk;
+      ha = l.v_sa * ts + l.v_aa * ta + l.v_ak * tk;
+      hk = l.v_sk * ts + l.v_ak * ta + l.v_kk * tk;
+      q = hs * ts + ha * ta + hk * tk;
     }
     const float sum = q + var;
     l.sleep_ma += hs / sum * y;
     l.awake_ma += ha / sum * y;
+    l.load_k += hk / sum * y;
     l.v_ss = fmaxf(l.v_ss - hs * hs / sum, 0);
     l.v_sa -= hs * ha / sum;
     l.v_aa = fmaxf(l.v_aa - ha * ha / sum, 0);
-    // neither current can be below zero: what one cannot give, the other takes
-    const float min_s = 0.001f, min_a = 0.1f * l.cfg_awake, total = l.sleep_ma * ts + l.awake_ma * ta;
+    l.v_sk -= hs * hk / sum;
+    l.v_ak -= ha * hk / sum;
+    l.v_kk = fmaxf(l.v_kk - hk * hk / sum, 0);
+    // none of them can be below zero: what one cannot give, the others take
+    const float min_s = 0.001f, min_a = 0.1f * l.cfg_awake, min_k = 0.1f;
+    if (l.load_k < min_k) {
+      const float d = (l.load_k - min_k) * tk;    // < 0
+      l.load_k = min_k;
+      if (ta > 0) l.awake_ma += d / ta;
+    }
+    const float total = l.sleep_ma * ts + l.awake_ma * ta;
     if (l.sleep_ma < min_s) {
       l.sleep_ma = min_s;
       if (ta > 0) l.awake_ma = (total - min_s * ts) / ta;
@@ -839,6 +891,7 @@ class Estimator {
       learn_(l, c, mah, volt_var_(c) + count_var_(mah, c));
       l.v_ss += 0.0025f * l.sleep_ma * l.sleep_ma;   // currents drift, 5 % per discharge
       l.v_aa += 0.0025f * l.awake_ma * l.awake_ma;
+      l.v_kk += 0.0025f * l.load_k * l.load_k;
       l.cycles++;
       l.last = c;
     }
@@ -851,7 +904,7 @@ class Estimator {
     const Learned &l = st->learned;
     const float ts = c.sleep_h(), ta = c.awake_h(), used = count_mah_(l, c), ve = volt_var_(c);
     const float y = volt_mah_(c) - used, far = y * y / 9 - ve;
-    float vc = l.v_ss * ts * ts + 2 * l.v_sa * ts * ta + l.v_aa * ta * ta + count_var_(used, c);
+    float vc = state_var_(l, ts, ta, c.load_mah) + count_var_(used, c);
     if (far > vc) vc = far;
     if (vc < 0) vc = 0;
     return clamp_pct_(c.p0 - (used + vc / (vc + ve) * y) / capacity_total_mah() * 100);

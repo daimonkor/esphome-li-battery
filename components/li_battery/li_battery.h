@@ -127,7 +127,8 @@ class LiBattery : public PollingComponent {
   void reset();
 
   // ---- 1.4.0 charge counter (`counter:`)
-  // a load on top of the awake current while it is on, mA (e.g. Wi-Fi); 0 = off
+  // A load on top of the awake current while it is on, mA (e.g. Wi-Fi); 0 = off. What it really takes is learned
+  // too (1.6.0): learned().load_k times this. While it is on, time_left_h() is the time in this mode.
   void set_load(float ma);
   // a known one-off consumption, mAh
   void add_charge(float mah);
@@ -138,7 +139,9 @@ class LiBattery : public PollingComponent {
   // p0 / p (percent at the start / now). last_discharge().running() is false until there has been one.
   const Cycle &discharge() const { return this->st_().run; }
   const Cycle &last_discharge() const { return this->st_().learned.last; }
-  // the learned currents (sleep_ma, awake_ma) and the number of discharges they come from
+  // the current now that a load is on, mA; NAN without one
+  float loaded_ma() const { return this->state_ != nullptr ? this->est_.loaded_ma() : NAN; }
+  // the learned currents (sleep_ma, awake_ma, load_k) and the number of discharges they come from
   const Learned &learned() const { return this->st_().learned; }
   // taken from the battery since the charge, mAh; Wh and the real capacity only with a current / power sensor
   float used_mah() const { return this->state_ != nullptr ? this->est_.used_mah(this->state_->run) : NAN; }
@@ -171,7 +174,11 @@ class LiBattery : public PollingComponent {
   uint32_t counter_key_{0};
   ESPPreferenceObject counter_pref_;
   uint32_t counted_{0};   // millis() up to which the time awake is counted
-  float load_ma_{0};
+#ifdef USE_ESP32
+  static void before_restart_();
+  void register_restart_();
+  LiBattery *next_{nullptr};
+#endif
   int64_t slept_{0};      // the sleep before this start, ms
   float slept_ma_{NAN};   // and its current, if measured
 
