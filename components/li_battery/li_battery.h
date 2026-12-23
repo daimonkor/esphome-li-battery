@@ -16,6 +16,7 @@
 
 #include "li_battery_core.h"
 
+#include <string>
 #include <vector>
 
 namespace esphome {
@@ -84,6 +85,9 @@ class LiBattery : public PollingComponent {
   void set_on_battery_sensor(sensor::Sensor *s) { this->on_battery_s_ = s; }
   void set_starts_sensor(sensor::Sensor *s) { this->starts_s_ = s; }
   void set_start_time_sensor(sensor::Sensor *s) { this->start_time_s_ = s; }
+  void set_used_sensor(sensor::Sensor *s) { this->used_s_ = s; }
+  void set_used_energy_sensor(sensor::Sensor *s) { this->used_energy_s_ = s; }
+  void set_learned_capacity_sensor(sensor::Sensor *s) { this->learned_capacity_s_ = s; }
 #ifdef USE_BINARY_SENSOR
   void set_charging_binary_sensor(binary_sensor::BinarySensor *s) { this->charging_s_ = s; }
   void set_low_binary_sensor(binary_sensor::BinarySensor *s) { this->low_s_ = s; }
@@ -133,6 +137,10 @@ class LiBattery : public PollingComponent {
   const Cycle &last_discharge() const { return this->st_().learned.last; }
   // the learned currents (sleep_ma, awake_ma) and the number of discharges they come from
   const Learned &learned() const { return this->st_().learned; }
+  // taken from the battery since the charge, mAh; Wh and the real capacity only with a current / power sensor
+  float used_mah() const { return this->state_ != nullptr ? this->est_.used_mah(this->state_->run) : NAN; }
+  float used_wh() const { return this->state_ != nullptr ? this->est_.used_wh(this->state_->run) : NAN; }
+  float learned_capacity_mah() const { return this->state_ != nullptr ? this->est_.learned_capacity_mah() : NAN; }
   // average current of the device, mA; NAN = not known well enough yet
   float average_ma() const { return this->state_ != nullptr ? this->est_.average_ma() : NAN; }
 
@@ -140,6 +148,7 @@ class LiBattery : public PollingComponent {
   void apply_params_();
   void count_();
   void save_();
+  std::string cycle_str_(const Cycle &c) const;
   const State &st_() const { return this->state_ != nullptr ? *this->state_ : this->ram_state_; }   // also before setup()
   void process_(float v, float i);
   void publish_();
@@ -163,7 +172,7 @@ class LiBattery : public PollingComponent {
 
   sensor::Sensor *percent_s_{nullptr}, *voltage_s_{nullptr}, *report_s_{nullptr}, *remaining_s_{nullptr},
       *time_left_s_{nullptr}, *power_s_{nullptr}, *average_s_{nullptr}, *on_battery_s_{nullptr}, *starts_s_{nullptr},
-      *start_time_s_{nullptr};
+      *start_time_s_{nullptr}, *used_s_{nullptr}, *used_energy_s_{nullptr}, *learned_capacity_s_{nullptr};
 #ifdef USE_BINARY_SENSOR
   binary_sensor::BinarySensor *charging_s_{nullptr}, *low_s_{nullptr}, *critical_s_{nullptr};
 #endif

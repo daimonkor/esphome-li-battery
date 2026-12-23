@@ -47,6 +47,17 @@ GOOD = {
     "lifepo4_4s": "li_battery:\n  voltage: v\n  chemistry: lifepo4\n  cells_series: 4\n",
     "charge_detect": "li_battery:\n  voltage: v\n  charge_detect: true\n  charge_voltage: 4.17\n  charging:\n    name: c\n  time_left:\n    name: t\n",
     "counter": "li_battery:\n  voltage: v\n  charge_detect: true\n  capacity: 920\n  counter:\n",
+    "counter_current": textwrap.dedent("""\
+        li_battery:
+          voltage: v
+          current: i
+          capacity: 2900
+          counter:
+            used: {name: a}
+            used_energy: {name: b}
+            learned_capacity: {name: c}
+            last_discharge: {name: d}
+        """),
     "counter_all": textwrap.dedent("""\
         deep_sleep:
           sleep_duration: 5min
@@ -95,9 +106,13 @@ BAD = {
         "li_battery:\n  voltage: v\n  current: i\n  charge_detect: true\n",
         "'charge_detect' is for voltage only",
     ),
-    "counter_with_current": (
-        "li_battery:\n  voltage: v\n  current: i\n  capacity: 920\n  counter:\n",
-        "'counter' is for boards without a current sensor",
+    "counter_awake_with_current": (
+        "li_battery:\n  voltage: v\n  current: i\n  capacity: 920\n  counter:\n    awake_current: 35mA\n",
+        "'awake_current' is for boards without a current sensor",
+    ),
+    "counter_energy_without_current": (
+        "li_battery:\n  voltage: v\n  charge_detect: true\n  capacity: 920\n  counter:\n    used_energy: {name: a}\n",
+        "'used_energy' needs a 'current' or 'power' sensor",
     ),
     "counter_without_charge_detect": (
         "li_battery:\n  voltage: v\n  capacity: 920\n  counter:\n",

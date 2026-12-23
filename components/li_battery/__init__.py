@@ -18,6 +18,7 @@ from esphome.const import (
     DEVICE_CLASS_BATTERY_CHARGING,
     DEVICE_CLASS_CURRENT,
     DEVICE_CLASS_DURATION,
+    DEVICE_CLASS_ENERGY,
     DEVICE_CLASS_POWER,
     DEVICE_CLASS_PROBLEM,
     DEVICE_CLASS_VOLTAGE,
@@ -25,12 +26,14 @@ from esphome.const import (
     PLATFORM_ESP32,
     PLATFORM_HOST,
     STATE_CLASS_MEASUREMENT,
+    STATE_CLASS_TOTAL,
     UNIT_HOUR,
     UNIT_MILLIAMP,
     UNIT_PERCENT,
     UNIT_SECOND,
     UNIT_VOLT,
     UNIT_WATT,
+    UNIT_WATT_HOURS,
 )
 from esphome.helpers import fnv1_hash
 
@@ -78,6 +81,9 @@ CONF_ON_BATTERY = "on_battery"
 CONF_STARTS = "starts"
 CONF_START_TIME = "start_time"
 CONF_LAST_DISCHARGE = "last_discharge"
+CONF_USED = "used"
+CONF_USED_ENERGY = "used_energy"
+CONF_LEARNED_CAPACITY = "learned_capacity"
 # outputs
 CONF_PERCENT = "percent"
 CONF_REST_VOLTAGE = "rest_voltage"
@@ -137,11 +143,17 @@ def _validate(config):
     if config.get(CONF_CHARGE_DETECT) and (CONF_CURRENT in config or CONF_POWER in config):
         raise cv.Invalid("'charge_detect' is for voltage only; with a current the charging state comes from its sign")
     if CONF_COUNTER in config:
-        if CONF_CURRENT in config or CONF_POWER in config:
-            raise cv.Invalid("'counter' is for boards without a current sensor")
-        if not config[CONF_CHARGE_DETECT]:
+        counter = config[CONF_COUNTER]
+        measured = CONF_CURRENT in config or CONF_POWER in config
+        if measured and CONF_AWAKE_CURRENT in counter:
+            raise cv.Invalid("'awake_current' is for boards without a current sensor: here it is measured")
+        for key in (CONF_USED_ENERGY, CONF_LEARNED_CAPACITY):
+            if key in counter and not measured:
+                raise cv.Invalid(f"'{key}' needs a 'current' or 'power' sensor")
+        if not measured and not config[CONF_CHARGE_DETECT]:
             raise cv.Invalid("'counter' needs charge_detect: true — a discharge is counted from charge to charge")
-        if CONF_CAPACITY not in config:
+        # with a current sensor it may also come from the `type: capacity` number of this platform
+        if not measured and CONF_CAPACITY not in config:
             raise cv.Invalid("'counter' needs the 'capacity' of the battery")
     return config
 
@@ -154,14 +166,15 @@ def _final_validate(config):
 
 FINAL_VALIDATE_SCHEMA = _final_validate
 
-# 1.4.0: charge counted from the time asleep / awake (no current sensor); every discharge corrects the currents
+# 1.4.0: charge counted from the time asleep / awake (no current sensor); every discharge corrects the currents.
+# 1.5.0: with a current / power sensor the current is counted, and a discharge teaches the real capacity.
 COUNTER_SCHEMA = cv.All(
     lambda value: {} if value is None else value,  # just `counter:`
     cv.Schema(
         {
             # start values, until the first discharge has corrected them
             cv.Optional(CONF_SLEEP_CURRENT, default="50uA"): cv.All(cv.current, cv.float_range(min=0, max=1)),
-            cv.Optional(CONF_AWAKE_CURRENT, default="40mA"): cv.All(cv.current, cv.float_range(min=0.0001, max=5)),
+            cv.Optional(CONF_AWAKE_CURRENT): cv.All(cv.current, cv.float_range(min=0.0001, max=5)),
             # the two currents were measured, not guessed: use the counter from the first discharge
             cv.Optional(CONF_MEASURED, default=False): cv.boolean,
             cv.Optional(CONF_BOOT_TIME, default="200ms"): cv.positive_time_period_milliseconds,
@@ -190,6 +203,28 @@ COUNTER_SCHEMA = cv.All(
                 unit_of_measurement=UNIT_SECOND,
                 accuracy_decimals=1,
                 device_class=DEVICE_CLASS_DURATION,
+                state_class=STATE_CLASS_MEASUREMENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            cv.Optional(CONF_USED): sensor.sensor_schema(
+                unit_of_measurement="mAh",
+                accuracy_decimals=0,
+                icon="mdi:battery-minus",
+                state_class=STATE_CLASS_MEASUREMENT,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            # with a current / power sensor
+            cv.Optional(CONF_USED_ENERGY): sensor.sensor_schema(
+                unit_of_measurement=UNIT_WATT_HOURS,
+                accuracy_decimals=2,
+                device_class=DEVICE_CLASS_ENERGY,
+                state_class=STATE_CLASS_TOTAL,
+                entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+            ),
+            cv.Optional(CONF_LEARNED_CAPACITY): sensor.sensor_schema(
+                unit_of_measurement="mAh",
+                accuracy_decimals=0,
+                icon="mdi:battery-check",
                 state_class=STATE_CLASS_MEASUREMENT,
                 entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             ),
@@ -363,13 +398,14 @@ async def to_code(config):
         cg.add(var.set_counter_key(fnv1_hash(f"li_battery_counter_{config[CONF_ID].id}")))
         cg.add(cg.RawStatement(f"{var}->core_config().counter = true;"))
         cg.add(cg.RawStatement(f"{var}->core_config().sleep_ma = {counter[CONF_SLEEP_CURRENT] * 1000}f;"))
-        cg.add(cg.RawStatement(f"{var}->core_config().awake_ma = {counter[CONF_AWAKE_CURRENT] * 1000}f;"))
+        cg.add(cg.RawStatement(f"{var}->core_config().awake_ma = {counter.get(CONF_AWAKE_CURRENT, 0.040) * 1000}f;"))
         if counter[CONF_MEASURED]:
             cg.add(cg.RawStatement(f"{var}->core_config().start_err = 0.15f;"))
         cg.add(cg.RawStatement(f"{var}->core_config().boot_ms = {counter[CONF_BOOT_TIME].total_milliseconds}UL;"))
         percent = str(counter[CONF_CORRECT_PERCENT]).lower()
         cg.add(cg.RawStatement(f"{var}->core_config().counter_percent = {percent};"))
-        for key in (CONF_AVERAGE_CURRENT, CONF_ON_BATTERY, CONF_STARTS, CONF_START_TIME):
+        for key in (CONF_AVERAGE_CURRENT, CONF_ON_BATTERY, CONF_STARTS, CONF_START_TIME, CONF_USED, CONF_USED_ENERGY,
+                    CONF_LEARNED_CAPACITY):
             if key in counter:
                 cg.add(getattr(var, f"set_{key}_sensor")(await sensor.new_sensor(counter[key])))
         if CONF_LAST_DISCHARGE in counter:

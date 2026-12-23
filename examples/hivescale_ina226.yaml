@@ -14,7 +14,7 @@ logger:
 external_components:
   - source:
       type: local
-      path: ../components           # in your project: github://daimonkor/esphome-li-battery@v1.4.0
+      path: ../components           # in your project: github://daimonkor/esphome-li-battery@v1.5.0
     components: [li_battery]
 
 i2c:
@@ -85,6 +85,17 @@ li_battery:
   capacity: bat_capacity_mah        # whole pack in this number -> cells_parallel stays 1; 0 = no coulomb counting
   internal_resistance: 0.14         # ohm, measured 2026-10-01
   update_interval: 2s               # the scale's coulomb interval
+  counter:                          # 1.5.0: counts the current, learns the real capacity
+    used:
+      name: Battery Used
+    used_energy:
+      name: Battery Used Energy
+    learned_capacity:
+      name: Battery Learned Capacity
+    average_current:
+      name: Battery Average Current
+    last_discharge:
+      name: Battery Last Discharge
   percent:
     name: Battery Level
   charging:

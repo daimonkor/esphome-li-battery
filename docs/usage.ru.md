@@ -9,7 +9,7 @@
 
 ```yaml
 external_components:
-  - source: github://daimonkor/esphome-li-battery@v1.4.0
+  - source: github://daimonkor/esphome-li-battery@v1.5.0
     components: [li_battery]
 
 sensor:
@@ -191,6 +191,21 @@ const auto &now = id(bat).discharge();        // с последней заря�
 ESP_LOGI("bat", "%.1f h, %u starts, %.1f s each", now.hours(), (unsigned) now.wakes, now.awake_s());
 const auto &last = id(bat).last_discharge();  // прошлый, уже законченный разряд
 if (last.running()) ESP_LOGI("bat", "%.0f -> %.0f %% in %.1f d", last.p0, last.p, last.hours() / 24);
+```
+
+С датчиком тока или мощности (INA226) `charge_detect` и токи не нужны. Счётчик измеряет и узнаёт настоящую ёмкость:
+
+```yaml
+li_battery:
+  voltage: bat_voltage
+  current: bat_current             # or power: bat_power
+  capacity: 2900                   # the label: only to start from
+  internal_resistance: 0.14
+  counter:
+    used: {name: Battery used}                       # mAh since the charge
+    used_energy: {name: Battery used energy}         # Wh
+    learned_capacity: {name: Battery real capacity}  # mAh
+    average_current: {name: Battery average current}
 ```
 
 ## 8. Сборки

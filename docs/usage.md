@@ -9,7 +9,7 @@ The smallest config that works — a template sensor stands in for your real vol
 
 ```yaml
 external_components:
-  - source: github://daimonkor/esphome-li-battery@v1.4.0
+  - source: github://daimonkor/esphome-li-battery@v1.5.0
     components: [li_battery]
 
 sensor:
@@ -187,6 +187,21 @@ const auto &now = id(bat).discharge();        // since the charge
 ESP_LOGI("bat", "%.1f h, %u starts, %.1f s each", now.hours(), (unsigned) now.wakes, now.awake_s());
 const auto &last = id(bat).last_discharge();  // the last finished one
 if (last.running()) ESP_LOGI("bat", "%.0f -> %.0f %% in %.1f d", last.p0, last.p, last.hours() / 24);
+```
+
+With a current or power sensor (INA226) leave out `charge_detect` and the currents. The counter then measures, and learns the real capacity:
+
+```yaml
+li_battery:
+  voltage: bat_voltage
+  current: bat_current             # or power: bat_power
+  capacity: 2900                   # the label: only to start from
+  internal_resistance: 0.14
+  counter:
+    used: {name: Battery used}                       # mAh since the charge
+    used_energy: {name: Battery used energy}         # Wh
+    learned_capacity: {name: Battery real capacity}  # mAh
+    average_current: {name: Battery average current}
 ```
 
 ## 8. Packs

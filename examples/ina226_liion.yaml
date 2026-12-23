@@ -52,6 +52,17 @@ li_battery:
   cells_parallel: 3
   internal_resistance: 0.14       # ohm, pack
   update_interval: 2s
+  counter:                          # 1.5.0: counts the current, learns the real capacity
+    used:
+      name: Battery Used
+    used_energy:
+      name: Battery Used Energy
+    learned_capacity:
+      name: Battery Learned Capacity
+    average_current:
+      name: Battery Average Current
+    last_discharge:
+      name: Battery Last Discharge
   percent:
     name: Battery Level
   charging:

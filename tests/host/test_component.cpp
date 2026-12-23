@@ -204,10 +204,42 @@ static void test_off_and_safe_mode() {
   CHECK(world::flash_writes == 0);
 }
 
+// INA226: only a power sensor, so the current is P / V.
+static void test_meter() {
+  world::flash.clear();
+  world::millis = 0;
+  sensor::Sensor v, p, used, energy, cap;
+  LiBattery bat;
+  bat.set_voltage_sensor(&v);
+  bat.set_power_sensor(&p);
+  bat.capacity().value = 3000;
+  bat.core_config().counter = true;
+  bat.core_config().sleep_ma = 0.05f;
+  bat.set_counter_key(43);
+  bat.set_used_sensor(&used);
+  bat.set_used_energy_sensor(&energy);
+  bat.set_learned_capacity_sensor(&cap);
+  bat.setup();
+  for (int k = 0; k < 1801; k++) {
+    world::millis += 2000;
+    world::rtc_us += 2000000ULL;
+    v.publish_state(4.0f);
+    p.publish_state(0.8f);                                  // 200 mA
+    bat.update();
+  }
+  bat.set_load(60);                                         // measured already
+  bat.add_charge(5);
+  CHECK_NEAR(used.state, 200, 1);
+  CHECK_NEAR(energy.state, 0.8, 0.01);
+  CHECK_NEAR(bat.average_ma(), 200, 1);
+  CHECK(std::isnan(cap.state));
+}
+
 int main() {
   test_sleep_and_awake();
   test_life();
   test_load();
+  test_meter();
   test_off_and_safe_mode();
   std::printf("%s: component, %d checks, %d failed\n", g_fail ? "FAILED" : "OK", g_checks, g_fail);
   return g_fail ? 1 : 0;

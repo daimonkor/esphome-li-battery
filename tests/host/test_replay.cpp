@@ -80,7 +80,30 @@ int main(int argc, char **argv) {
   std::printf("li_battery vs scales code:      max diff %.6f %%\n", max_legacy);
   std::printf("li_battery vs reported to HA:   mean %.3f %%, max %.3f %%, >1 %% in %ld of %ld ticks\n",
               n_ha ? sum_ha / n_ha : 0, max_ha, n_ha_far, n_ha);
-  const bool ok = fails == 0 && rows.size() > 20000 && charge_ticks > 500 && max_ha < 1.0;
+
+  // the counter (1.5.0) on the same data, state kept through the sleep: a full charge, then 100 h down to empty
+  Config cc = c;
+  cc.counter = cc.counter_current = true;
+  State cs;
+  Estimator ce(cc, &cs);
+  seg = -1;
+  int64_t before = 0;
+  for (const Row &r : rows) {
+    const int64_t now = r.t + 100000;
+    if (seg >= 0 && r.seg != seg) ce.count_sleep(now - before);
+    else if (seg >= 0) ce.count_awake(now - before);
+    seg = r.seg;
+    before = now;
+    ce.update(r.v, r.i, now);
+  }
+  const float cap = cs.learned.cap_mah, err = std::sqrt(cs.learned.v_cc);
+  std::printf("counter: %.0f -> %.0f %%, %.0f mAh, %.1f Wh in %.0f h; capacity %.0f +-%.0f mAh (label 8700), asleep %.0f mA\n",
+              cs.run.p0, cs.run.p, ce.used_mah(cs.run), ce.used_wh(cs.run), cs.run.hours(), cap, err, cs.learned.sleep_ma);
+  // Mostly asleep, where nothing is measured: one discharge leaves the capacity known to 11 % only. So the sum has
+  // to agree with it within two of its own errors, and the capacity must not be shown as known yet.
+  const bool counted = cs.run.p0 > 95 && cs.percent < 3 && cap > 5000 && cap < 8000 && cs.learned.sleep_ma > 25 &&
+                       std::fabs(ce.used_mah(cs.run) - cap) < 2 * err && std::isnan(ce.learned_capacity_mah());
+  const bool ok = counted && fails == 0 && rows.size() > 20000 && charge_ticks > 500 && max_ha < 1.0;
   std::printf("%s\n", ok ? "OK" : "FAILED");
   return ok ? 0 : 1;
 }

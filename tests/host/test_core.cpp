@@ -994,6 +994,142 @@ static void test_counter_without() {
   CHECK(e4.learned().cycles == 0 && e4.learned().sleep_ma == 0.3f);
 }
 
+// ------------------------------------------------------------------ 1.5.0 the counter with a current sensor
+static Config meter_cfg() {
+  Config c;
+  c.curve = builtin_curve(Chemistry::LIION);
+  c.capacity_mah = 3000;
+  c.internal_resistance = 0.1f;
+  c.smoothing = 1;
+  c.only_falls = false;
+  c.round_percent = false;
+  c.counter = c.counter_current = true;
+  return c;
+}
+
+// An always-on (or sleeping) device with a meter; the real cell is not the one in the config.
+struct Meter {
+  Estimator &e;
+  int64_t t = 1000;
+  float soc = 50, cap = 2500, r = 0.1f, gain = 1, a[3] = {0, 0, 0};
+  explicit Meter(Estimator &est) : e(est) {}
+  float rest_v() const {
+    float off = 0;
+    for (int k = 0; k < 3; k++) off += a[k] * std::sin((float) (k + 1) * 3.14159f * soc / 100);
+    return voltage_from_pct(e.cfg.curve, soc) + off;
+  }
+  float tick(float i, float s = 5) {
+    t += (int64_t) (s * 1000);
+    e.count_awake((int64_t) (s * 1000));
+    soc = std::min(100.0f, std::max(0.0f, soc - i * 1000 * s / 3600 / cap * 100));
+    return e.update(rest_v() - i * r, i * gain, t);
+  }
+  void sleep(float s, float ma) {
+    t += (int64_t) (s * 1000);
+    e.count_sleep((int64_t) (s * 1000));
+    soc = std::max(0.0f, soc - ma * s / 3600 / cap * 100);
+  }
+  void charge() {
+    while (soc < 99.9f) tick(-0.8f);
+    for (int k = 0; k < 10; k++) tick(-0.03f);              // tapered off: full
+  }
+};
+
+static void test_meter_capacity() {
+  static const int CELLS = 60, CYCLES = 3;
+  std::mt19937 rng(11);
+  std::uniform_real_distribution<float> U(0, 1);
+  std::normal_distribution<float> N(0, 1);
+  double err[CYCLES] = {0}, volt[CYCLES] = {0}, cap_err = 0;
+  long n[CYCLES] = {0};
+  for (int cell = 0; cell < CELLS; cell++) {
+    State st;
+    Estimator e(meter_cfg(), &st);
+    Meter m(e);
+    m.cap = 3000 * (0.65f + 0.4f * U(rng));
+    m.gain = 1 + 0.007f * N(rng);
+    for (float &x : m.a) x = 0.015f * N(rng);
+    m.charge();
+    for (int c = 0; c < CYCLES; c++) {
+      while (m.soc > 0.5f) {
+        const float p = m.tick(U(rng) < 0.1f ? 0.5f : 0.06f);
+        err[c] += (p - m.soc) * (p - m.soc);
+        volt[c] += (st.pct_true - m.soc) * (st.pct_true - m.soc);
+        n[c]++;
+      }
+      m.charge();
+      CHECK((int) e.learned().cycles == c + 1);
+    }
+    CHECK_NEAR(e.learned_capacity_mah(), m.cap, 0.12 * m.cap);
+    cap_err += std::fabs(e.learned().cap_mah / m.cap - 1);
+  }
+  for (int c = 0; c < CYCLES; c++)
+    std::printf("meter, %d cells, discharge %d: percent off by %.1f (voltage alone %.1f)\n", CELLS, c + 1,
+                std::sqrt(err[c] / n[c]), std::sqrt(volt[c] / n[c]));
+  std::printf("meter: capacity off by %.1f %% after %d discharges\n", cap_err / CELLS * 100, CYCLES);
+  CHECK(cap_err / CELLS < 0.05);
+  CHECK(err[2] / n[2] < 0.36 * volt[2] / n[2]);
+}
+
+static void test_meter_counts() {
+  State st;
+  Estimator e(meter_cfg(), &st);
+  Meter m(e);
+  m.charge();
+  for (int k = 0; k < 720 * 5; k++) m.tick(0.1f);           // 5 h at 100 mA
+  CHECK_NEAR(e.used_mah(e.running()), 500, 2);
+  CHECK_NEAR(e.used_wh(e.running()), 0.5 * 4.1, 0.1);
+  CHECK_NEAR(e.average_ma(), 100, 1);
+  CHECK_NEAR(e.time_left_h(3.0f), e.remaining_mah() / 100, 0.5);   // the average, not this second
+  // a short charge is given back, it is the same discharge
+  for (int k = 0; k < 360; k++) m.tick(-0.2f);
+  CHECK(std::isnan(e.time_left_h(-0.2f)));
+  for (int k = 0; k < 10; k++) m.tick(0.1f);
+  CHECK_NEAR(e.used_mah(e.running()), 401, 3);
+  CHECK(e.running().p0 == 100 && e.learned().cycles == 0);
+  // nobody read the meter for an hour while awake: not counted
+  const float u = e.running().extra_mah;
+  m.tick(0.1f, 3600);
+  CHECK(e.running().extra_mah == u);
+  // restart: goes on from flash
+  while (m.soc > 60) m.tick(0.1f);
+  const Saved flash = e.to_save();
+  State s2;
+  Estimator e2(meter_cfg(), &s2);
+  CHECK(e2.restore(flash));
+  e2.count_start();
+  Meter m2(e2);
+  m2.soc = m.soc;
+  m2.tick(0.1f);
+  CHECK(e2.running().p0 == 100 && e2.learned().cap_mah == e.learned().cap_mah);
+  // another capacity in the config: learned anew
+  e2.cfg.capacity_mah = 5000;
+  m2.tick(0.1f);
+  CHECK(e2.learned().cfg_cap == 5000);
+  e2.cfg.capacity_mah = 0;                                  // not set: the voltage
+  CHECK_NEAR(m2.tick(0.1f), s2.pct_true, 1e-3);
+}
+
+// Mostly asleep with something left on: hours of work show the capacity, hours of sleep the current asleep.
+static void test_meter_sleep() {
+  State st;
+  Estimator e(meter_cfg(), &st);
+  Meter m(e);
+  m.charge();
+  while (m.soc > 60) m.tick(0.2f);
+  while (m.soc > 0.5f) {
+    for (int k = 0; k < 12; k++) m.tick(0.2f);
+    m.sleep(3600, 8);
+  }
+  CHECK_NEAR(e.learned().cap_mah, 2500, 125);
+  CHECK_NEAR(e.learned().sleep_ma, 8, 1.5);
+  CHECK_NEAR(e.used_mah(e.running()), 2500, 150);
+  m.soc = 70;                                               // charged by the sun while asleep
+  m.sleep(3600, 0);
+  m.tick(0.2f);
+  CHECK(e.learned().cycles == 1 && e.running().running());
+}
+
 int main() {
   test_curves();
   test_sensor_equivalence();
@@ -1026,6 +1162,9 @@ int main() {
   test_counter_cells();
   test_counter_measured();
   test_counter_without();
+  test_meter_capacity();
+  test_meter_counts();
+  test_meter_sleep();
   std::printf("%s: %d checks, %d failed\n", g_fail ? "FAILED" : "OK", g_checks, g_fail);
   return g_fail ? 1 : 0;
 }

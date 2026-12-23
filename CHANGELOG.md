@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0 — 2026-12-23
+
+- `counter:` with a `current` or `power` sensor (INA226): counts the measured charge and energy, and every discharge
+  teaches the real capacity of the battery and the current asleep. The percent, `remaining` and `time_left` (at the
+  average current) go by them. On 60 model cells: percent off by 3.2 % by the voltage alone, 0.9 % after one
+  discharge; capacity off by 1 % after three. Without `counter:` nothing changes.
+- New outputs of the counter: `used` (mAh since the charge, also without a current sensor), and with one
+  `used_energy` (Wh) and `learned_capacity` (mAh). In lambdas `used_mah()`, `used_wh()`, `learned_capacity_mah()`.
+- State magic `LiB6` / `LiC2`: the deep-sleep state and the counter start over once after the update.
+
 ## 1.4.0 — 2026-12-23
 
 - Charge counter without a current sensor (voltage only, `charge_detect`): `counter:`. Counts the time asleep and

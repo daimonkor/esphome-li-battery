@@ -19,7 +19,7 @@ be changed from Home Assistant.
 
 ```yaml
 external_components:
-  - source: github://daimonkor/esphome-li-battery@v1.4.0
+  - source: github://daimonkor/esphome-li-battery@v1.5.0
     components: [li_battery]
 ```
 
@@ -172,6 +172,27 @@ hardly depend on it. A big load that is on now and then has to be reported: `id(
 comes on (mA on top of `awake_current`), `set_load(0)` when it goes off. A discharge of less than 20 % teaches
 nothing. The data is kept in flash (once an hour), because a flat battery clears RTC memory. ESP32 only; with
 `deep_sleep` it needs `restore: rtc`.
+
+**Charge counter with a current or power sensor** (1.5.0): the same `counter:`, without `charge_detect`. The
+current is counted all the time (with `power` alone, as power / voltage), and the discharge teaches the **real
+capacity** of the battery: `capacity` is only a value to start from. Percent, `remaining` and `time_left` (at the
+average current) go by it. Asleep nothing is measured, so that current is learned too, from the hours of sleep.
+On a model of 60 cells the percent was off by 3.2 % by the voltage alone and 0.9 % after one discharge, the learned
+capacity by 1 %. A charge under 8 % is given back to the same discharge; a charge while asleep is seen by the voltage only.
+
+| Key in `counter:` | |
+|---|---|
+| `used` | sensor, mAh since the charge (works without a current sensor too, calculated) |
+| `used_energy` | sensor, Wh since the charge |
+| `learned_capacity` | sensor, mAh of the whole pack; unknown until it is known to better than 10 % |
+| `sleep_current` | a value to start from, only for `deep_sleep`; with `measured: true` it is trusted |
+| `last_discharge` | text: `100 -> 3 %, 4.3 d, 6480 mAh, 24.5 Wh, 62.80 mA` |
+
+A device that sleeps most of the time needs more than one discharge: on a real one of a scale (105 h, mostly asleep)
+the capacity came out as 6460 ± 720 mAh with 8700 on the label, so `learned_capacity` stayed unknown.
+
+`awake_current`, `set_load()` and `add_charge()` are not needed here: all of it is measured. `internal_resistance`
+matters: without it a load looks like an empty battery. `average_current`, `on_battery`, `starts` work as above.
 
 **Current tuning (A):** `charge_enter_current` (−0.008), `charge_exit_current` (−0.004),
 `discharge_current` (0.008), `debounce` (2 updates), `full_voltage` (4.15 V per cell, by chemistry),

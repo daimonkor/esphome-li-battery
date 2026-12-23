@@ -72,6 +72,7 @@ void LiBattery::setup() {
   }
   this->est_.st = this->state_;
   this->apply_params_();
+  this->est_.cfg.counter_current = this->has_current_input_();
 
   if (this->est_.cfg.counter) {
     this->counter_pref_ = global_preferences->make_preference<Saved>(this->counter_key_, true);
@@ -159,11 +160,18 @@ void LiBattery::on_safe_shutdown() {
   if (this->est_.save_due()) this->save_();
 }
 
-static std::string cycle_str(const Cycle &c, float capacity_mah) {
-  char buf[96];
+std::string LiBattery::cycle_str_(const Cycle &c) const {
+  char buf[128];
   const float h = c.hours();
-  snprintf(buf, sizeof(buf), "%.0f -> %.0f %%, %.1f d, %" PRIu32 " starts x %.1f s, %.2f mA", c.p0, c.p, h / 24, c.wakes,
-           c.wakes ? c.awake_s() : 0.0f, h > 0 ? (c.p0 - c.p) / 100 * capacity_mah / h : 0.0f);
+  int n = snprintf(buf, sizeof(buf), "%.0f -> %.0f %%, %.1f d", c.p0, c.p, h / 24);
+  float mah = (c.p0 - c.p) / 100 * this->est_.capacity_total_mah();
+  if (this->est_.cfg.counter_current) {
+    mah = this->est_.used_mah(c);
+    n += snprintf(buf + n, sizeof(buf) - n, ", %.0f mAh, %.1f Wh", mah, this->est_.used_wh(c));
+  } else {
+    n += snprintf(buf + n, sizeof(buf) - n, ", %" PRIu32 " starts x %.1f s", c.wakes, c.wakes ? c.awake_s() : 0.0f);
+  }
+  snprintf(buf + n, sizeof(buf) - n, ", %.2f mA", h > 0 ? mah / h : 0.0f);
   return buf;
 }
 
@@ -203,15 +211,19 @@ void LiBattery::process_(float v, float i) {
     ESP_LOGW(TAG, "battery critical %s (%.3f V)", st.critical ? "ON" : "OFF", st.ocv);
   if (st.charging != was_chg) ESP_LOGI(TAG, "charging %s", st.charging ? "started" : "ended");
   if (st.learned.cycles != was_cycles) {
-    ESP_LOGI(TAG, "discharge over: %s", cycle_str(st.learned.last, this->est_.capacity_total_mah()).c_str());
-    ESP_LOGI(TAG, "learned: %.3f mA asleep, %.1f mA awake", st.learned.sleep_ma, st.learned.awake_ma);
+    ESP_LOGI(TAG, "discharge over: %s", this->cycle_str_(st.learned.last).c_str());
+    if (this->est_.cfg.counter_current) {
+      ESP_LOGI(TAG, "learned: capacity %.0f mAh, %.3f mA asleep", st.learned.cap_mah, st.learned.sleep_ma);
+    } else {
+      ESP_LOGI(TAG, "learned: %.3f mA asleep, %.1f mA awake", st.learned.sleep_ma, st.learned.awake_ma);
+    }
   }
   if (this->est_.save_due()) this->save_();
   ESP_LOGD(TAG, "V %.3f I %.3f -> rest %.3f V, %.1f %% (curve %.1f %%)%s%s%s%s", v, i, st.ocv, st.percent, st.pct_true,
            st.low ? " LOW" : "", st.critical ? " CRITICAL" : "", st.charging ? " CHARGING" : "",
            st.full_relax ? " FULL-HOLD" : "");
   if (st.run.running())
-    ESP_LOGD(TAG, "counter %.1f %%: %s", st.pct_cnt, cycle_str(st.run, this->est_.capacity_total_mah()).c_str());
+    ESP_LOGD(TAG, "counter %.1f %%: %s", st.pct_cnt, this->cycle_str_(st.run).c_str());
 }
 
 void LiBattery::publish_() {
@@ -250,7 +262,7 @@ void LiBattery::publish_() {
     if (!this->status_s_->has_state() || this->status_s_->state != s) this->status_s_->publish_state(s);
   }
   if (this->last_s_ != nullptr && st.learned.last.running()) {
-    const std::string s = cycle_str(st.learned.last, this->est_.capacity_total_mah());
+    const std::string s = this->cycle_str_(st.learned.last);
     if (!this->last_s_->has_state() || this->last_s_->state != s) this->last_s_->publish_state(s);
   }
 #endif
@@ -258,6 +270,9 @@ void LiBattery::publish_() {
   const Cycle &c = st.run;
   if (this->on_battery_s_ != nullptr) this->on_battery_s_->publish_state(c.running() ? c.hours() : 0);
   if (this->starts_s_ != nullptr) this->starts_s_->publish_state(c.running() ? c.wakes : 0);
+  if (this->used_s_ != nullptr) this->used_s_->publish_state(c.running() ? this->used_mah() : 0);
+  if (this->used_energy_s_ != nullptr) this->used_energy_s_->publish_state(c.running() ? this->used_wh() : 0);
+  if (this->learned_capacity_s_ != nullptr) this->learned_capacity_s_->publish_state(this->learned_capacity_mah());
   if (this->start_time_s_ != nullptr) this->start_time_s_->publish_state(c.running() ? c.awake_s() : NAN);
 }
 
@@ -279,16 +294,19 @@ void LiBattery::dump_config() {
                   c.full_max_gap_pct);
   if (c.counter && this->state_ != nullptr) {
     const Learned &l = this->state_->learned;
-    const float cap = this->est_.capacity_total_mah();
-    ESP_LOGCONFIG(TAG, "  Counter: starts from %.3f mA asleep, %.1f mA awake, boot %" PRIu32 " ms", c.sleep_ma, c.awake_ma,
-                  c.boot_ms);
+    if (c.counter_current) {
+      ESP_LOGCONFIG(TAG, "  Counter: measured current, %.3f mA asleep, learned capacity %.0f mAh", l.sleep_ma, l.cap_mah);
+    } else {
+      ESP_LOGCONFIG(TAG, "  Counter: starts from %.3f mA asleep, %.1f mA awake, boot %" PRIu32 " ms", c.sleep_ma, c.awake_ma,
+                    c.boot_ms);
+    }
     if (l.cycles > 0) {
       ESP_LOGCONFIG(TAG, "    Learned from %" PRIu32 " discharges: %.3f mA asleep, %.1f mA awake", l.cycles, l.sleep_ma,
                     l.awake_ma);
-      ESP_LOGCONFIG(TAG, "    Last discharge: %s", cycle_str(l.last, cap).c_str());
+      ESP_LOGCONFIG(TAG, "    Last discharge: %s", this->cycle_str_(l.last).c_str());
     }
     if (this->state_->run.running())
-      ESP_LOGCONFIG(TAG, "    This discharge: %s", cycle_str(this->state_->run, cap).c_str());
+      ESP_LOGCONFIG(TAG, "    This discharge: %s", this->cycle_str_(this->state_->run).c_str());
   }
   ESP_LOGCONFIG(TAG, "  Restore: %s", this->restore_ == Restore::RTC ? "rtc" : "none");
   if (this->has_current_input_()) LOG_UPDATE_INTERVAL(this);
@@ -302,6 +320,9 @@ void LiBattery::dump_config() {
   LOG_SENSOR("  ", "On battery", this->on_battery_s_);
   LOG_SENSOR("  ", "Starts", this->starts_s_);
   LOG_SENSOR("  ", "Start time", this->start_time_s_);
+  LOG_SENSOR("  ", "Used", this->used_s_);
+  LOG_SENSOR("  ", "Used energy", this->used_energy_s_);
+  LOG_SENSOR("  ", "Learned capacity", this->learned_capacity_s_);
 }
 
 #ifdef USE_NUMBER
