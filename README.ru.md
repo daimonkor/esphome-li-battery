@@ -18,7 +18,7 @@
 
 ```yaml
 external_components:
-  - source: github://daimonkor/esphome-li-battery@v1.5.0
+  - source: github://daimonkor/esphome-li-battery@v1.5.1
     components: [li_battery]
 ```
 
@@ -189,6 +189,9 @@ number:
 
 Устройству, которое почти всё время спит, одного разряда мало: на настоящем разряде весов (105 ч, в основном сон)
 ёмкость вышла 6460 ± 720 мА·ч при 8700 на этикетке, поэтому `learned_capacity` осталась неизвестной.
+
+Если измеритель работает и пока плата спит, передай результат после старта: `id(bat).set_sleep_current(30)` (мА).
+Тогда о сне ничего выучивать не надо, и для ёмкости хватает одного разряда.
 
 `awake_current`, `set_load()` и `add_charge()` здесь не нужны: всё измеряется. `internal_resistance` важно: без него
 нагрузка выглядит как севшая батарея. `average_current`, `on_battery`, `starts` работают как выше.

@@ -131,6 +131,9 @@ class LiBattery : public PollingComponent {
   void set_load(float ma);
   // a known one-off consumption, mAh
   void add_charge(float mah);
+  // 1.5.1: the current during the last deep sleep, mA (+ discharge), if something measured it, e.g. an INA226 left
+  // on. Call it once after the start, before or after setup(). Without it the current asleep is learned.
+  void set_sleep_current(float ma);
   // The running discharge and the last finished one: hours(), wakes, awake_s() (one start, s), awake_h(),
   // p0 / p (percent at the start / now). last_discharge().running() is false until there has been one.
   const Cycle &discharge() const { return this->st_().run; }
@@ -169,6 +172,8 @@ class LiBattery : public PollingComponent {
   ESPPreferenceObject counter_pref_;
   uint32_t counted_{0};   // millis() up to which the time awake is counted
   float load_ma_{0};
+  int64_t slept_{0};      // the sleep before this start, ms
+  float slept_ma_{NAN};   // and its current, if measured
 
   sensor::Sensor *percent_s_{nullptr}, *voltage_s_{nullptr}, *report_s_{nullptr}, *remaining_s_{nullptr},
       *time_left_s_{nullptr}, *power_s_{nullptr}, *average_s_{nullptr}, *on_battery_s_{nullptr}, *starts_s_{nullptr},

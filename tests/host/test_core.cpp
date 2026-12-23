@@ -1130,6 +1130,98 @@ static void test_meter_sleep() {
   CHECK(e.learned().cycles == 1 && e.running().running());
 }
 
+// 1.5.1: a scale: 2 h asleep at 30 mA with the meter on, a minute awake. Nearly all of it is used asleep.
+static void test_meter_measured_sleep() {
+  std::mt19937 rng(5);
+  std::uniform_real_distribution<float> U(0, 1);
+  std::normal_distribution<float> N(0, 1);
+  double cap_err = 0;
+  for (int cell = 0; cell < 40; cell++) {
+    State st;
+    Estimator e(meter_cfg(), &st);
+    Meter m(e);
+    m.cap = 3000 * (0.65f + 0.4f * U(rng));
+    m.gain = 1 + 0.007f * N(rng);
+    for (float &x : m.a) x = 0.015f * N(rng);
+    m.charge();
+    while (m.soc > 0.5f) {
+      const float ma = 30 + 2 * N(rng);
+      m.sleep(7200, ma);
+      e.sleep_measured(7200000 - e.cfg.boot_ms, ma * m.gain + 0.5f * N(rng));
+      for (int k = 0; k < 12; k++) m.tick(0.2f);
+    }
+    CHECK(e.running().sleep_h() < 0.01f && e.running().slept_ms > 0);
+    CHECK_NEAR(e.used_mah(e.running()), m.cap, 0.04 * m.cap);
+    CHECK_NEAR(e.average_ma(), 31.4, 1.5);
+    CHECK_NEAR(e.learned_capacity_mah(), m.cap, 0.15 * m.cap);
+    cap_err += std::fabs(e.learned().cap_mah / m.cap - 1);
+  }
+  std::printf("meter, asleep measured: capacity off by %.1f %% after 1 discharge\n", cap_err / 40 * 100);
+  CHECK(cap_err / 40 < 0.06);
+}
+
+// The seconds between the last reading and the sleep are counted too, at that current.
+static void test_meter_before_sleep() {
+  State st;
+  Estimator e(meter_cfg(), &st);
+  Meter m(e);
+  m.charge();
+  for (int k = 0; k < 3; k++) m.tick(0.36f);                // the end of the charge takes two readings
+  const float u = e.running().extra_mah;
+  e.count_awake(10000);
+  e.count_sleep(60000);
+  CHECK_NEAR(e.running().extra_mah - u, 1.0, 1e-3);
+  e.sleep_measured(61000, 5);                               // longer than the sleep: refused
+  CHECK(e.running().slept_ms == 0);
+  e.sleep_measured(50000, NAN);
+  CHECK(e.running().slept_ms == 0);
+}
+
+// Anything in any order: the numbers stay sane.
+static void test_fuzz() {
+  std::mt19937 rng(17);
+  std::uniform_real_distribution<float> U(0, 1);
+  for (int run = 0; run < 400; run++) {
+    State st;
+    Config cfg = run % 2 ? meter_cfg() : counter_cfg();
+    Estimator e(cfg, &st);
+    int64_t t = 1000;
+    float v = 3.0f + 1.2f * U(rng);
+    Saved flash;
+    for (int k = 0; k < 400; k++) {
+      const float r = U(rng);
+      const int64_t dt = (int64_t) (r < 0.9f ? 5000 * U(rng) : 4e7f * U(rng));
+      t += dt;
+      if (U(rng) < 0.2f) {
+        e.count_sleep(dt);
+        if (U(rng) < 0.5f) e.sleep_measured((int64_t) (dt * 1.2f * U(rng)), 200 * (U(rng) - 0.3f));
+      } else {
+        e.count_awake(dt);
+      }
+      v = std::min(4.3f, std::max(0.0f, v + 0.4f * (U(rng) - 0.5f)));
+      const float q = U(rng), vv = q < 0.02f ? NAN : v, i = q > 0.98f ? NAN : 3 * (U(rng) - 0.4f);
+      if (run % 2 && !std::isnan(i)) e.update(vv, i, t);
+      else e.update_voltage(vv, t);
+      if (U(rng) < 0.02f) t -= 100000;                      // the clock went back
+      if (e.save_due()) flash = e.to_save();
+      if (U(rng) < 0.01f) {
+        st.reset();
+        e.restore(flash);
+        e.count_start();
+      }
+      if (U(rng) < 0.005f) e.cfg.capacity_mah = 4000 * U(rng);
+      const Learned &l = st.learned;
+      CHECK(std::isnan(st.percent) || (st.percent >= 0 && st.percent <= 100));
+      CHECK(std::isfinite(l.cap_mah) && std::isfinite(l.sleep_ma) && std::isfinite(l.awake_ma));
+      CHECK(l.v_ss >= 0 && l.v_cc >= 0 && std::isfinite(l.v_sc) && std::isfinite(l.v_ss) && std::isfinite(l.v_cc));
+      CHECK(std::isfinite(st.run.extra_mah) && std::isfinite(st.run.wh) && st.run.sleep_ms >= 0 && st.run.slept_ms >= 0);
+      const float ma = e.average_ma(), left = e.time_left_h(0.1f);
+      CHECK(std::isnan(ma) || (ma > 0 && std::isfinite(ma)));
+      CHECK(std::isnan(left) || (left >= 0 && std::isfinite(left)));
+    }
+  }
+}
+
 int main() {
   test_curves();
   test_sensor_equivalence();
@@ -1165,6 +1257,9 @@ int main() {
   test_meter_capacity();
   test_meter_counts();
   test_meter_sleep();
+  test_meter_measured_sleep();
+  test_meter_before_sleep();
+  test_fuzz();
   std::printf("%s: %d checks, %d failed\n", g_fail ? "FAILED" : "OK", g_checks, g_fail);
   return g_fail ? 1 : 0;
 }

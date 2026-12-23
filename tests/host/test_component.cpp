@@ -235,11 +235,39 @@ static void test_meter() {
   CHECK(std::isnan(cap.state));
 }
 
+// 1.5.1: the current asleep read from the meter at the start, before or after setup().
+static void test_sleep_current() {
+  for (int order = 0; order < 2; order++) {
+    world::flash.clear();
+    world::millis = 0;
+    sensor::Sensor v, i, used;
+    LiBattery bat;
+    bat.set_voltage_sensor(&v);
+    bat.set_current_sensor(&i);
+    bat.capacity().value = 3000;
+    bat.core_config().counter = true;
+    bat.core_config().sleep_ma = 0.05f;
+    bat.set_counter_key(44 + order);
+    bat.set_used_sensor(&used);
+    if (order == 0) bat.set_sleep_current(30);              // nothing slept yet: must not count
+    bat.setup();
+    if (order == 1) bat.set_sleep_current(30);
+    v.publish_state(4.0f);
+    bat.update();                                           // no current yet: waits
+    CHECK(!bat.discharge().running());
+    i.publish_state(0.1f);
+    bat.update();
+    CHECK(bat.discharge().running());
+    CHECK(bat.discharge().slept_ms == 0);
+  }
+}
+
 int main() {
   test_sleep_and_awake();
   test_life();
   test_load();
   test_meter();
+  test_sleep_current();
   test_off_and_safe_mode();
   std::printf("%s: component, %d checks, %d failed\n", g_fail ? "FAILED" : "OK", g_checks, g_fail);
   return g_fail ? 1 : 0;

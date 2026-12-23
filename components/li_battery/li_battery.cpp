@@ -78,7 +78,9 @@ void LiBattery::setup() {
     this->counter_pref_ = global_preferences->make_preference<Saved>(this->counter_key_, true);
     const int64_t started = now_ms() - millis();
     if (this->state_->cnt_ms > 0) {   // woke up from deep sleep
+      this->slept_ = started - this->state_->cnt_ms - (int64_t) this->est_.cfg.boot_ms;
       this->est_.count_sleep(started - this->state_->cnt_ms);
+      this->est_.sleep_measured(this->slept_, this->slept_ma_);
     } else {                          // power on or a restart: go on from flash
       Saved saved;
       if (this->counter_pref_.load(&saved)) this->est_.restore(saved);
@@ -108,7 +110,10 @@ void LiBattery::update() {
   } else if (this->power_in_ != nullptr && this->power_in_->has_state()) {
     i = Estimator::current_from_power(this->power_in_->state, v);
   }
-  if (std::isnan(i)) i = 0;   // no current reading yet: treat as rest
+  if (std::isnan(i)) {
+    if (this->est_.cfg.counter) return;   // the time waits for the first reading
+    i = 0;   // no current reading yet: treat as rest
+  }
   this->process_(v, i);
   this->publish_();
 }
@@ -148,6 +153,12 @@ void LiBattery::save_() {
 void LiBattery::set_load(float ma) {
   this->count_();   // up to now with the old load
   this->load_ma_ = ma > 0 ? ma : 0;
+}
+
+void LiBattery::set_sleep_current(float ma) {
+  const bool first = std::isnan(this->slept_ma_);
+  this->slept_ma_ = ma;
+  if (this->state_ != nullptr && first) this->est_.sleep_measured(this->slept_, ma);   // else setup() does it
 }
 
 void LiBattery::add_charge(float mah) {
@@ -301,8 +312,12 @@ void LiBattery::dump_config() {
                     c.boot_ms);
     }
     if (l.cycles > 0) {
-      ESP_LOGCONFIG(TAG, "    Learned from %" PRIu32 " discharges: %.3f mA asleep, %.1f mA awake", l.cycles, l.sleep_ma,
-                    l.awake_ma);
+      if (c.counter_current) {
+        ESP_LOGCONFIG(TAG, "    Learned from %" PRIu32 " discharges", l.cycles);
+      } else {
+        ESP_LOGCONFIG(TAG, "    Learned from %" PRIu32 " discharges: %.3f mA asleep, %.1f mA awake", l.cycles, l.sleep_ma,
+                      l.awake_ma);
+      }
       ESP_LOGCONFIG(TAG, "    Last discharge: %s", this->cycle_str_(l.last).c_str());
     }
     if (this->state_->run.running())

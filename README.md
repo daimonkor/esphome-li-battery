@@ -19,7 +19,7 @@ be changed from Home Assistant.
 
 ```yaml
 external_components:
-  - source: github://daimonkor/esphome-li-battery@v1.5.0
+  - source: github://daimonkor/esphome-li-battery@v1.5.1
     components: [li_battery]
 ```
 
@@ -190,6 +190,9 @@ capacity by 1 %. A charge under 8 % is given back to the same discharge; a charg
 
 A device that sleeps most of the time needs more than one discharge: on a real one of a scale (105 h, mostly asleep)
 the capacity came out as 6460 ± 720 mAh with 8700 on the label, so `learned_capacity` stayed unknown.
+
+If the meter keeps measuring while the board sleeps, tell the result after the start: `id(bat).set_sleep_current(30)`
+(mA). Then nothing has to be learned about the sleep, and one discharge is enough for the capacity.
 
 `awake_current`, `set_load()` and `add_charge()` are not needed here: all of it is measured. `internal_resistance`
 matters: without it a load looks like an empty battery. `average_current`, `on_battery`, `starts` work as above.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.1 — 2026-12-23
+
+- `set_sleep_current(mA)`: if something measured the current during the deep sleep (an INA226 left on), it is counted
+  as measured instead of learned. For a device that sleeps most of the time that is nearly all of its consumption:
+  on 40 model cells the capacity was off by 2.9 % after one discharge.
+- Fixed, counter with a current sensor: the seconds between the last reading and the sleep were lost; after a start
+  the time before the first current reading was counted as 0 mA.
+- State magic `LiB7` / `LiC3`: the counter starts over once after the update.
+
 ## 1.5.0 — 2026-12-23
 
 - `counter:` with a `current` or `power` sensor (INA226): counts the measured charge and energy, and every discharge
