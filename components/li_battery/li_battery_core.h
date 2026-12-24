@@ -108,6 +108,9 @@ struct Config {
   float jump_up_v = 0.10f;         // per cell: a rise bigger than this is accepted at once (charger)
   bool only_falls = true;          // without a jump the percent may only fall ...
   float rise_accept_pct = 10;      // ... unless it rises by this much at once
+  // 1.6.1: a load told with set_load() (Wi-Fi) pulls the voltage down, and it comes back only some readings
+  // after the load is off: this long the percent may rise again, up to where it was before the load.
+  uint32_t load_relax_ms = 3UL * 3600UL * 1000UL;
   bool round_percent = true;       // whole percents (also used for only_falls)
 
   // levels (both modes)
@@ -247,9 +250,9 @@ struct Saved {
 // 1.2.0: "LiB2" — the struct grew (charge detection); 1.2.1: "LiB3" (top-of-charge tracking);
 // 1.3.0: "LiB4" (full-charge hold); 1.4.0: "LiB5" (charge counter);
 // 1.5.0: "LiB6" (counter with a current sensor); 1.5.1: "LiB7" (measured current asleep);
-// 1.6.0: "LiB8" (learned loads).
+// 1.6.0: "LiB8" (learned loads); 1.6.1: "LiB9" (percent before a load).
 // An old RTC copy after an OTA is dropped once.
-static constexpr uint32_t STATE_MAGIC = 0x4C694238u;  // "LiB8"
+static constexpr uint32_t STATE_MAGIC = 0x4C694239u;  // "LiB9"
 static constexpr uint8_t REPORT_MAX_N = 16;
 static constexpr int64_t HALF_DAY_MS = 12LL * 3600 * 1000;
 
@@ -258,6 +261,8 @@ struct State {
   // voltage-only
   float vf = 0;                    // smoothed rest voltage per cell, 0 = no history
   int16_t pct_last = -1;           // last whole percent, -1 = none
+  int64_t sag_ms = 0;              // 1.6.1: last reading with a load on, 0 = no load lately
+  float sag_top = 100, sag_top_cnt = 100;   // percent before the load: by the voltage, by the counter
   float ring[REPORT_MAX_N] = {0};
   uint8_t ring_n = 0, ring_i = 0;
   float report_v = 0;              // last reported pack voltage, 0 = none
@@ -349,6 +354,9 @@ class Estimator {
     const float curve = pct_from_voltage(cfg.curve, st->vf);
     float p = curve;
     if (cfg.round_percent) p = roundf(p);
+    load_sag_(now_ms);
+    if (after_load_() && st->pct_last >= 0 && p > st->pct_last && !st->charging && !charge_ended && !jump)
+      st->pct_last = (int16_t) lroundf(fmaxf(st->pct_last, fminf(p, st->sag_top)));   // the sag passes: not a charge
     if (cfg.only_falls && st->pct_last >= 0 && p > st->pct_last && !jump && !st->charging && !charge_ended &&
         p < st->pct_last + cfg.rise_accept_pct)
       p = st->pct_last;
@@ -641,6 +649,19 @@ class Estimator {
   }
 
  protected:
+  // 1.6.1: remember the percent before a load; forget it when the voltage has had the time to come back
+  void load_sag_(int64_t now_ms) {
+    if (now_ms <= 0) return;
+    if (st->charging || (st->sag_ms > 0 && now_ms - st->sag_ms > (int64_t) cfg.load_relax_ms)) st->sag_ms = 0;
+    if (!(load_ma > 0) || st->charging) return;
+    if (st->sag_ms <= 0) {
+      st->sag_top = st->pct_last >= 0 ? st->pct_last : 100;
+      st->sag_top_cnt = std::isnan(st->pct_cnt) ? 100 : st->pct_cnt;
+    }
+    st->sag_ms = now_ms;
+  }
+  bool after_load_() const { return st->sag_ms > 0 && !(load_ma > 0); }
+
   void levels_(float p, float v_cell) {
     if (!std::isnan(p)) {
       if (p <= cfg.low_pct) st->low = true;
@@ -749,7 +770,7 @@ class Estimator {
       float s = p + st->full_gap * k;
       if (cfg.round_percent) s = roundf(s);
       if (s > 100.0f) s = 100.0f;
-      if (!std::isnan(st->pct_volt) && s > st->pct_volt) s = st->pct_volt;   // never rises while closing
+      if (!std::isnan(st->pct_volt) && s > st->pct_volt && !after_load_()) s = st->pct_volt;   // never rises while closing
       if (s < p) s = p;
       if (s - p < 0.5f) st->full_gap = -1;   // closed
       return s;
@@ -949,6 +970,7 @@ class Estimator {
     }
     float s = left_(c);
     if (cfg.round_percent) s = roundf(s);
+    if (after_load_() && !fresh && s > st->pct_cnt) st->pct_cnt = fmaxf(st->pct_cnt, fminf(s, st->sag_top_cnt));
     if (cfg.only_falls && !fresh && !std::isnan(st->pct_cnt) && s > st->pct_cnt && s < st->pct_cnt + cfg.rise_accept_pct)
       s = st->pct_cnt;
     if (!(fabsf(s - st->saved_pct) < 1) || fabsf(c.hours() - st->saved_h) >= 1) st->save = true;

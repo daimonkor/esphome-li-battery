@@ -19,7 +19,7 @@ be changed from Home Assistant.
 
 ```yaml
 external_components:
-  - source: github://daimonkor/esphome-li-battery@v1.6.0
+  - source: github://daimonkor/esphome-li-battery@v1.6.1
     components: [li_battery]
 ```
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.1 — 2026-12-24
+
+- Fixed, without a current sensor: a load told with `set_load()` (e.g. Wi-Fi) pulls the voltage down, and the percent
+  stayed at the lower value after it. For 3 hours after the load the percent may now come back, never above what it
+  was before (`load_relax_ms`).
+- Struct change: state magic `LiB9`. The counter and what it has learned are kept (flash copy).
+
 ## 1.6.0 — 2026-12-23
 
 - The current of a load (`set_load()`, e.g. Wi-Fi) is learned like the currents asleep and awake: the mA given are only

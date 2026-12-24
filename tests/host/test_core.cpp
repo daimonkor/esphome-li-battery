@@ -851,6 +851,34 @@ static void test_counter_load_learned() {
   CHECK_NEAR(e.time_left_h(NAN) / 24, days, 0.01);
 }
 
+// 2026-12-23, Move Sensor: 92 %, Wi-Fi on for some minutes, the voltage sags to 89 %, Wi-Fi off, the voltage is
+// back — and the percent stayed at 89. It must come back, but never above what it was, and not much later.
+static void test_percent_after_load() {
+  for (int late = 0; late < 2; late++) {
+    State st;
+    Estimator e(counter_cfg(), &st);
+    const float v92 = voltage_from_pct(e.cfg.curve, 92), v88 = voltage_from_pct(e.cfg.curve, 88);
+    int64_t t = 1000;
+    auto read = [&](float v, int n, int64_t step) {
+      float p = 0;
+      for (int k = 0; k < n; k++) p = e.update_voltage(v, t += step);
+      return p;
+    };
+    CHECK_NEAR(read(v92, 30, 600000), 92, 0.6);
+    e.load_ma = 60;
+    CHECK_NEAR(read(v88, 60, 5000), 88, 0.6);               // five minutes of Wi-Fi
+    CHECK_NEAR(read(v92, 3, 5000), 88, 0.6);                // Wi-Fi still on: no rise
+    e.load_ma = 0;
+    if (late) t += 4 * 3600000LL;                           // nothing read for hours: the old rule again
+    CHECK_NEAR(read(v92, 16, 600000), late ? 88 : 92, 0.6);
+    CHECK(!st.charging);
+    if (!late) {
+      CHECK_NEAR(read(voltage_from_pct(e.cfg.curve, 95), 1, 600000), 92, 0.6);
+      CHECK_NEAR(read(voltage_from_pct(e.cfg.curve, 95), 30, 600000), 92, 0.6);   // not above the percent before
+    }
+  }
+}
+
 // Without loads their current stays as it was set, also when a discharge is far off.
 static void test_counter_load_unused() {
   State st;
@@ -1303,6 +1331,7 @@ int main() {
   test_counter_load();
   test_counter_load_learned();
   test_counter_load_unused();
+  test_percent_after_load();
   test_counter_percent();
   test_counter_cells();
   test_counter_measured();
